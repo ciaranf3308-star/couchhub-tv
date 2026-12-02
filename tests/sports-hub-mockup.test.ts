@@ -157,7 +157,10 @@ async function feedResults(nowMs: number): Promise<{
   return { tableResult, feedResult }
 }
 
-function liverpoolEpg(startMs: number): SportsFixture {
+function liverpoolEpg(
+  startMs: number,
+  stopMs: number = startMs + 2 * HOUR,
+): SportsFixture {
   return fixture({
     title: "Liverpool v Man Utd",
     teams: ["Liverpool", "Man Utd"],
@@ -165,7 +168,7 @@ function liverpoolEpg(startMs: number): SportsFixture {
     channelName: "Sky Sports Main Event",
     alsoOn: [{ channelId: 202, channelName: "Sky Sports Premier League" }],
     startMs,
-    stopMs: startMs + 2 * HOUR,
+    stopMs,
     id: `201:${startMs}:liverpool v man utd`,
   })
 }
@@ -346,7 +349,7 @@ describe("bug 4b — both call sites use the pre-match window", () => {
     expect(late.station).toBe(STATION_TBC)
   })
 
-  it("buildNextMatchRows: the Watch target agrees with the station in all three cases", () => {
+  it("buildNextMatchRows: the Watch target agrees with the station in all cases", () => {
     const prematch = buildNextMatchRows(MOCK_NEXT_FIXTURES, [
       liverpoolEpg(KICKOFF - 30 * MINUTE),
     ])
@@ -357,8 +360,13 @@ describe("bug 4b — both call sites use the pre-match window", () => {
       "Sky Sports Main Event",
     )
 
+    // Hub-station-fix (2026-12-02): the "too early" case is an
+    // earlier programme that has already ENDED before kick-off —
+    // a long block starting 90 minutes before kick-off but still
+    // running at kick-off IS the broadcast (containment), so it
+    // matches; see the next case.
     const tooEarly = buildNextMatchRows(MOCK_NEXT_FIXTURES, [
-      liverpoolEpg(KICKOFF - 90 * MINUTE),
+      liverpoolEpg(KICKOFF - 90 * MINUTE, KICKOFF - 30 * MINUTE),
     ])
     expect(tooEarly[0].matched.stationKnown).toBe(false)
     expect(tooEarly[0].epgFixture).toBeNull()
@@ -368,6 +376,23 @@ describe("bug 4b — both call sites use the pre-match window", () => {
     ])
     expect(late[0].matched.stationKnown).toBe(false)
     expect(late[0].epgFixture).toBeNull()
+  })
+
+  it("buildNextMatchRows: a long block starting 90 minutes before kick-off but still running matches (containment)", () => {
+    // The 2 Dec 2026 shape (18:00–23:15 block, 20:15 kick-off):
+    // the listing starts well before the old 60-minute window,
+    // but it contains kick-off, so station and Watch target agree
+    // on it.
+    const longBlock = buildNextMatchRows(MOCK_NEXT_FIXTURES, [
+      liverpoolEpg(KICKOFF - 90 * MINUTE),
+    ])
+    expect(longBlock[0].matched.stationKnown).toBe(true)
+    expect(longBlock[0].matched.watchable).toBe(true)
+    expect(longBlock[0].epgFixture).not.toBeNull()
+    expect(longBlock[0].epgFixture?.channelName).toBe(
+      "Sky Sports Main Event",
+    )
+    expect(longBlock[0].epgFixture?.startMs).toBe(KICKOFF - 90 * MINUTE)
   })
 })
 

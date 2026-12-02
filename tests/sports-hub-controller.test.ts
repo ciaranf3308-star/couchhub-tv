@@ -28,6 +28,7 @@ import {
   buildLiveTuneUrl,
   buildSportsEntryCardModel,
   buildSportsHubModel,
+  dropPostKickoffPossibleRows,
   fixtureContextActions,
   focusSportsHubInitial,
   installSportsHubController,
@@ -38,10 +39,12 @@ import {
   type SportsHubCallbacks,
   type SportsHubRoot,
 } from "@/scripts/followed-sports-page.ts"
-import type {
-  SportsFixture,
-  SportsScanResult,
+import {
+  splitSportsFixtures,
+  type SportsFixture,
+  type SportsScanResult,
 } from "@/scripts/lib/sports-fixture-scan.ts"
+import type { NextMatchRow } from "@/scripts/lib/sports-reminder-fire.ts"
 
 const NOW = Date.UTC(2026, 10, 14, 12, 0, 0)
 const HOUR = 3_600_000
@@ -290,6 +293,125 @@ describe("hub states (T20, T21, T22)", () => {
     const squadsAt = text.indexOf("Other Squads")
     const womenAt = text.indexOf("Manchester United Women v Arsenal Women")
     expect(womenAt).toBeGreaterThan(squadsAt)
+  })
+})
+
+describe("post-kick-off repeats are recorded, not possible (hub-station-fix, 2026-12-02)", () => {
+  // Match night, 20:11 — four minutes before Newcastle v Man Utd
+  // kicks off (20:15). The guide has two possible-tier rows for
+  // the same fixture: the 18:00–23:15 live block and the 23:45
+  // replay (no marker word in either). Only the replay drops.
+  const NIGHT = Date.UTC(2026, 11, 2, 20, 11, 0)
+  const KICKOFF = Date.UTC(2026, 11, 2, 20, 15, 0)
+
+  function liveBlock(): SportsFixture {
+    return fixture({
+      id: "1:sky-pl-hd:1800",
+      title: "Live: Premier League",
+      teams: ["Manchester United", "Newcastle"],
+      startMs: Date.UTC(2026, 11, 2, 18, 0, 0),
+      stopMs: Date.UTC(2026, 11, 2, 23, 15, 0),
+      channelName: "Sky Sports Premier League HD",
+      tier: "possible",
+    })
+  }
+
+  function replay(): SportsFixture {
+    return fixture({
+      id: "1:sky-pl-hd:2345",
+      title: "Premier League",
+      teams: ["Manchester United", "Newcastle United"],
+      startMs: Date.UTC(2026, 11, 2, 23, 45, 0),
+      stopMs: Date.UTC(2026, 11, 3, 0, 15, 0),
+      channelName: "Sky Sports Premier League HD",
+      tier: "possible",
+    })
+  }
+
+  /** A possible row for a different fixture — must never drop. */
+  function otherPossible(): SportsFixture {
+    return fixture({
+      id: "2:x:coventry",
+      title: "Man Utd v Coventry",
+      teams: ["Manchester United", "Coventry City"],
+      startMs: NIGHT + 5 * HOUR,
+      stopMs: NIGHT + 7 * HOUR,
+      channelName: "Sky Sports Main Event",
+      tier: "possible",
+    })
+  }
+
+  function newcastleRow(): NextMatchRow {
+    return {
+      matched: {
+        fixture: {
+          id: "fd-535125",
+          home: "Newcastle United FC",
+          away: "Manchester United FC",
+          competition: "Premier League",
+          startMs: KICKOFF,
+        },
+        station: "Sky Sports Premier League HD",
+        stationKnown: true,
+        stations: ["Sky Sports Premier League HD"],
+        watchable: true,
+      },
+      epgFixture: null,
+    }
+  }
+
+  function modelWith(nextMatches: NextMatchRow[] | undefined) {
+    return buildSportsHubModel({
+      followed: true,
+      hasPlaylist: true,
+      hasChannels: true,
+      epgStatus: "ready",
+      scanResult: scanResult([liveBlock(), replay(), otherPossible()]),
+      nowMs: NIGHT,
+      nextMatches,
+    })
+  }
+
+  it("the 23:45 replay drops out of Possible; the live block and other fixtures stay", () => {
+    const model = modelWith([newcastleRow()])
+    expect(model.split.possible.map((row) => row.title)).toEqual([
+      "Live: Premier League",
+      "Man Utd v Coventry",
+    ])
+  })
+
+  it("without feed fixtures (feed not fetched yet) nothing drops — the safe default", () => {
+    const model = modelWith(undefined)
+    expect(model.split.possible.map((row) => row.title)).toEqual([
+      "Live: Premier League",
+      "Premier League",
+      "Man Utd v Coventry",
+    ])
+  })
+
+  it("dropPostKickoffPossibleRows: a row starting exactly at kick-off is the broadcast, never a repeat", () => {
+    const split = splitSportsFixtures(
+      [
+        liveBlock(),
+        fixture({
+          id: "1:sky-pl-hd:2015",
+          title: "Live: Premier League",
+          teams: ["Manchester United", "Newcastle United"],
+          startMs: KICKOFF,
+          stopMs: KICKOFF + 2 * HOUR,
+          channelName: "Sky Sports Premier League HD",
+          tier: "possible",
+        }),
+      ],
+      NIGHT,
+    )
+    const dropped = dropPostKickoffPossibleRows(split, [
+      newcastleRow().matched.fixture,
+    ])
+    expect(dropped.possible.map((row) => row.title)).toEqual([
+      "Live: Premier League",
+      "Live: Premier League",
+    ])
   })
 })
 
