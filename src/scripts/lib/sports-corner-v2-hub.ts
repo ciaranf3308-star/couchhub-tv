@@ -131,41 +131,72 @@ export function formatFeedFixtureDateTime(startMs: number): string {
   return `${get("weekday")} ${get("day")} ${get("month")} ${get("hour")}:${get("minute")}`
 }
 
-// ── EPG ↔ feed kick-off matching: the pre-match window (bug 4b, 2026-11-21) ──
+// ── EPG ↔ feed kick-off matching: containment, not start-proximity ──
 
 /**
  * How early an EPG listing may start and still be the broadcast of
  * a feed fixture: 60 minutes before kick-off.
  *
- * Why 60: UK pre-match build-up slots run 30–60 minutes (Sky
- * Sports' standard build-up is 30 minutes, Super Sunday / big
- * matches run a full hour; TNT Sports is the same shape), so 60
- * covers the longest standard build-up. A listing starting more
- * than an hour before kick-off is a different programme — an
- * earlier match, a magazine show, the news — and matching it would
- * tune the user into the wrong programme. A listing starting after
- * kick-off never matches here: the broadcast has already begun
- * elsewhere, and the exact-minute rule never matched those either.
+ * Two uses, both still 60 minutes: the on-TV-now pre-match window
+ * (a fixture counts as "on TV now" only inside the hour before
+ * kick-off — followed-sports-page.ts) and the fallback below for
+ * listings with no stop time. The live-broadcast match itself is
+ * containment now (see epgListingMatchesKickoff): a listing
+ * starting more than an hour before kick-off is a different
+ * programme ONLY when it has already ended — a 5-hour live block
+ * still running at kick-off IS the broadcast.
  *
- * This is the shared rule for the two call sites that still match
- * on the exact kick-off minute — matchFixtureStation() in
+ * This is the shared rule for the two call sites that match a
+ * fixture to its listing — matchFixtureStation() in
  * football-data.ts (station) and buildNextMatchRows() in
  * sports-reminder-fire.ts (Watch target) — which must both use it
- * so station and Watch can never disagree about which listing a
- * match belongs to. (Neither file is owned by this change; the
- * helper + tests land here so the swap is a one-line call each.)
+ * (and both pass the listing stop) so station and Watch can never
+ * disagree about which listing a match belongs to. (Neither file
+ * is owned by this change; the helper + tests land here so the
+ * swap is a one-line call each.)
  */
 export const SPORTS_PREMATCH_WINDOW_MS = 60 * 60_000
 
+/**
+ * How far before kick-off a listing may start and still contain
+ * the broadcast (hub-station-fix, 2026-12-02): 6 hours. Sky's
+ * live blocks run 5+ hours (2 Dec 2026: "Live: Premier League"
+ * 18:00–23:15 around a 20:15 kick-off), so the old 60-minute cap
+ * rejected the real broadcast; a day-long block is still not a
+ * broadcast listing, so the lead stays bounded.
+ */
+export const SPORTS_LISTING_MAX_LEAD_MS = 6 * 60 * 60_000
+
 /** True when an EPG listing starting at `listingStartMs` is the
- *  broadcast of a fixture kicking off at `kickoffMs`: it starts at
- *  kick-off, or up to SPORTS_PREMATCH_WINDOW_MS before it. */
+ *  broadcast of a fixture kicking off at `kickoffMs`.
+ *
+ * With a stop time (the normal case — the EPG always carries one):
+ * containment — the listing starts at or before kick-off, is
+ * still running at kick-off, and starts no more than
+ * SPORTS_LISTING_MAX_LEAD_MS before it. A 5-hour live block
+ * starting at 18:00 matches a 20:15 kick-off; a replay starting
+ * after kick-off never matches, because it starts too late to
+ * contain it — a post-kick-off airing is a repeat, even without
+ * a replay/highlights marker word (hub-station-fix, 2026-12-02).
+ *
+ * Without a stop time (legacy callers, listings without an end):
+ * the old 60-minute start rule — it starts at kick-off, or up to
+ * SPORTS_PREMATCH_WINDOW_MS before it. */
 export function epgListingMatchesKickoff(
   listingStartMs: number,
   kickoffMs: number,
+  listingStopMs?: number,
 ): boolean {
   if (!Number.isFinite(listingStartMs) || !Number.isFinite(kickoffMs)) {
     return false
+  }
+  if (Number.isFinite(listingStopMs)) {
+    const leadMs = kickoffMs - listingStartMs
+    return (
+      leadMs >= 0 &&
+      leadMs <= SPORTS_LISTING_MAX_LEAD_MS &&
+      kickoffMs <= (listingStopMs as number)
+    )
   }
   const leadMs = kickoffMs - listingStartMs
   return leadMs >= 0 && leadMs <= SPORTS_PREMATCH_WINDOW_MS

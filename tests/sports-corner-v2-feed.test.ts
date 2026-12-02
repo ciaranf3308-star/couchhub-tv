@@ -32,6 +32,7 @@ import {
   getRecentForm,
   matchFixtureStation,
   matchFixtureStations,
+  normaliseTeamName,
   parseMatchesResponse,
   parseStandingsResponse,
   validateFootballDataKey,
@@ -366,6 +367,117 @@ describe("T-v2-3 — station matched vs Station TBC, no invented Watch data", ()
       },
     ])
     expect(wrongTeams.station).toBe(STATION_TBC)
+  })
+})
+
+describe("T-v2-3b — hub-station-fix: short club names + long live blocks (2026-12-02)", () => {
+  it("normaliseTeamName canonicalises guide short names to the feed's full names", () => {
+    const cases: Array<[string, string]> = [
+      ["Newcastle", "newcastle united"],
+      ["Newcastle United FC", "newcastle united"],
+      ["West Ham", "west ham united"],
+      ["West Ham United FC", "west ham united"],
+      ["Leeds", "leeds united"],
+      ["Wolves", "wolverhampton wanderers"],
+      ["Wolverhampton Wanderers FC", "wolverhampton wanderers"],
+      ["Brighton", "brighton hove albion"],
+      ["Brighton & Hove Albion FC", "brighton hove albion"],
+      ["Brighton and Hove Albion FC", "brighton hove albion"],
+      ["AFC Bournemouth", "bournemouth"],
+      ["Bournemouth", "bournemouth"],
+      ["Tottenham", "tottenham hotspur"],
+      ["Spurs", "tottenham hotspur"],
+      ["Forest", "nottingham forest"],
+      ["Villa", "aston villa"],
+      ["Man City", "manchester city"],
+      ["Manchester City FC", "manchester city"],
+      ["Palace", "crystal palace"],
+      ["Coventry", "coventry city"],
+      ["Sporting", "sporting cp"],
+      ["Sporting Clube de Portugal", "sporting cp"],
+      ["Manchester United FC", "manchester united"],
+      ["Man Utd", "manchester united"],
+      ["Sunderland AFC", "sunderland"],
+      ["Liverpool FC", "liverpool"],
+    ]
+    for (const [input, expected] of cases) {
+      expect(normaliseTeamName(input)).toBe(expected)
+    }
+  })
+
+  it("Newcastle v Man Utd, 2 Dec 2026: the 18:00–23:15 Sky block resolves the station", () => {
+    // The exact failure from match night: the feed fixture
+    // (MOCK_NEXT_FIXTURES[3], kick-off 20:15) against the guide
+    // listing as the scan reports it — teams from the description
+    // mention ("Manchester United", "Newcastle"), one 5h15m block
+    // on Sky Sports Premier League HD. Both gates failed before
+    // the fix (135-minute lead; "newcastle" ≠ "newcastle united").
+    const fixture = MOCK_NEXT_FIXTURES[3]
+    expect(fixture.home).toBe("Newcastle United FC")
+    expect(fixture.startMs).toBe(Date.UTC(2026, 11, 2, 20, 15, 0))
+    const matched = matchFixtureStation(fixture, [
+      {
+        home: "Manchester United",
+        away: "Newcastle",
+        startMs: Date.UTC(2026, 11, 2, 18, 0, 0),
+        stopMs: Date.UTC(2026, 11, 2, 23, 15, 0),
+        channelName: "Sky Sports Premier League HD",
+      },
+    ])
+    expect(matched.stationKnown).toBe(true)
+    expect(matched.watchable).toBe(true)
+    expect(matched.station).toBe("Sky Sports Premier League HD")
+    expect(matched.stations).toEqual(["Sky Sports Premier League HD"])
+  })
+
+  it("the 23:45 replay alone never resolves the station — a post-kick-off airing is a repeat", () => {
+    const fixture = MOCK_NEXT_FIXTURES[3]
+    const matched = matchFixtureStation(fixture, [
+      {
+        home: "Newcastle United",
+        away: "Manchester United",
+        startMs: Date.UTC(2026, 11, 2, 23, 45, 0),
+        stopMs: Date.UTC(2026, 11, 3, 0, 15, 0),
+        channelName: "Sky Sports Premier League HD",
+      },
+    ])
+    expect(matched.station).toBe(STATION_TBC)
+    expect(matched.stationKnown).toBe(false)
+    expect(matched.watchable).toBe(false)
+  })
+
+  it("live block + replay together: the station is the live block, never the replay", () => {
+    const fixture = MOCK_NEXT_FIXTURES[3]
+    const matched = matchFixtureStation(fixture, [
+      {
+        home: "Manchester United",
+        away: "Newcastle",
+        startMs: Date.UTC(2026, 11, 2, 18, 0, 0),
+        stopMs: Date.UTC(2026, 11, 2, 23, 15, 0),
+        channelName: "Sky Sports Premier League HD",
+      },
+      {
+        home: "Newcastle United",
+        away: "Manchester United",
+        startMs: Date.UTC(2026, 11, 2, 23, 45, 0),
+        stopMs: Date.UTC(2026, 11, 3, 0, 15, 0),
+        channelName: "Sky Sports Premier League HD",
+      },
+    ])
+    expect(matched.stationKnown).toBe(true)
+    expect(matched.station).toBe("Sky Sports Premier League HD")
+  })
+
+  it("a listing without a stop still uses the 60-minute start rule (legacy listings)", () => {
+    const fixture = MOCK_NEXT_FIXTURES[0]
+    const prematch = matchFixtureStation(fixture, [
+      { ...MOCK_EPG_LISTINGS[0], startMs: fixture.startMs - 30 * 60_000 },
+    ])
+    expect(prematch.stationKnown).toBe(true)
+    const tooEarly = matchFixtureStation(fixture, [
+      { ...MOCK_EPG_LISTINGS[0], startMs: fixture.startMs - 135 * 60_000 },
+    ])
+    expect(tooEarly.station).toBe(STATION_TBC)
   })
 })
 

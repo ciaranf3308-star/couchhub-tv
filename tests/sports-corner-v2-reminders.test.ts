@@ -722,6 +722,66 @@ describe("feed station matching for firing (mock sanity)", () => {
   })
 })
 
+describe("hub-station-fix: Newcastle v Man Utd, 2 Dec 2026 — station + Watch target (2026-12-02)", () => {
+  const KICKOFF = Date.UTC(2026, 11, 2, 20, 15, 0)
+  const NEWCASTLE = MOCK_NEXT_FIXTURES[3]!
+
+  /** The scan's row for the 18:00–23:15 "Live: Premier League"
+   *  block (teams from the description mention, tier possible). */
+  function liveBlock(): SportsFixture {
+    return fixture({
+      id: "1:sky-pl-hd:2026-12-02-18-00",
+      title: "Live: Premier League",
+      teams: ["Manchester United", "Newcastle"],
+      startMs: Date.UTC(2026, 11, 2, 18, 0, 0),
+      stopMs: Date.UTC(2026, 11, 2, 23, 15, 0),
+      channelName: "Sky Sports Premier League HD",
+      tier: "possible",
+    })
+  }
+
+  /** The scan's row for the 23:45–00:15 replay (no marker word). */
+  function replay(): SportsFixture {
+    return fixture({
+      id: "1:sky-pl-hd:2026-12-02-23-45",
+      title: "Premier League",
+      teams: ["Manchester United", "Newcastle United"],
+      startMs: Date.UTC(2026, 11, 2, 23, 45, 0),
+      stopMs: Date.UTC(2026, 11, 3, 0, 15, 0),
+      channelName: "Sky Sports Premier League HD",
+      tier: "possible",
+    })
+  }
+
+  it("the 18:00 live block resolves the station and the Watch target", () => {
+    expect(NEWCASTLE.startMs).toBe(KICKOFF)
+    const rows = nextRows([liveBlock()])
+    const row = rows[3]!
+    expect(row.matched.stationKnown).toBe(true)
+    expect(row.matched.station).toBe("Sky Sports Premier League HD")
+    expect(row.matched.watchable).toBe(true)
+    expect(row.epgFixture).not.toBeNull()
+    expect(row.epgFixture!.channelName).toBe("Sky Sports Premier League HD")
+    expect(row.epgFixture!.startMs).toBe(Date.UTC(2026, 11, 2, 18, 0, 0))
+  })
+
+  it("the 23:45 replay alone: Station TBC, no Watch target", () => {
+    const rows = nextRows([replay()])
+    const row = rows[3]!
+    expect(row.matched.stationKnown).toBe(false)
+    expect(row.matched.station).toBe("Station TBC")
+    expect(row.epgFixture).toBeNull()
+  })
+
+  it("live block + replay: station and Watch target are the live block, never the replay", () => {
+    const rows = nextRows([liveBlock(), replay()])
+    const row = rows[3]!
+    expect(row.matched.stationKnown).toBe(true)
+    expect(row.matched.station).toBe("Sky Sports Premier League HD")
+    expect(row.epgFixture!.startMs).toBe(Date.UTC(2026, 11, 2, 18, 0, 0))
+  })
+})
+
 describe("app-wide watcher — fires from a non-hub page (Phase 3 fix)", () => {
   /** A bare non-hub page (e.g. Live TV / Home): no [data-sports-hub-shell]. */
   function barePageHtml(): string {

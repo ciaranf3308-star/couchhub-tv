@@ -59,3 +59,85 @@ describe("epgListingMatchesKickoff — pre-match window", () => {
     expect(epgListingMatchesKickoff(KICKOFF, Number.NaN)).toBe(false)
   })
 })
+
+describe("epgListingMatchesKickoff — containment (hub-station-fix, 2026-12-02)", () => {
+  it("a long live block still running at kick-off matches (Newcastle v Man Utd, 2 Dec 2026)", () => {
+    // The real listing: "Live: Premier League" 18:00–23:15 on Sky
+    // Sports Premier League HD around a 20:15 kick-off. The old
+    // 60-minute start rule rejected it (135-minute lead); the
+    // block contains kick-off, so it IS the broadcast.
+    const kickoff = Date.UTC(2026, 11, 2, 20, 15, 0)
+    expect(
+      epgListingMatchesKickoff(
+        Date.UTC(2026, 11, 2, 18, 0, 0),
+        kickoff,
+        Date.UTC(2026, 11, 2, 23, 15, 0),
+      ),
+    ).toBe(true)
+  })
+
+  it("a listing starting exactly at kick-off and still running matches", () => {
+    expect(
+      epgListingMatchesKickoff(KICKOFF, KICKOFF, KICKOFF + 2 * 60 * MINUTE),
+    ).toBe(true)
+  })
+
+  it("a listing that ends before kick-off does not match", () => {
+    expect(
+      epgListingMatchesKickoff(
+        KICKOFF - 90 * MINUTE,
+        KICKOFF,
+        KICKOFF - 5 * MINUTE,
+      ),
+    ).toBe(false)
+  })
+
+  it("a listing starting after kick-off does not match — a post-kick-off airing is a repeat (23:45 replay)", () => {
+    const kickoff = Date.UTC(2026, 11, 2, 20, 15, 0)
+    expect(
+      epgListingMatchesKickoff(
+        Date.UTC(2026, 11, 2, 23, 45, 0),
+        kickoff,
+        Date.UTC(2026, 11, 3, 0, 15, 0),
+      ),
+    ).toBe(false)
+  })
+
+  it("a day-long block starting more than 6 hours before kick-off does not match", () => {
+    expect(
+      epgListingMatchesKickoff(
+        KICKOFF - 8 * 60 * MINUTE,
+        KICKOFF,
+        KICKOFF + 60 * MINUTE,
+      ),
+    ).toBe(false)
+  })
+
+  it("a listing starting exactly 6 hours before kick-off and still running matches (the lead cap edge)", () => {
+    expect(
+      epgListingMatchesKickoff(
+        KICKOFF - 6 * 60 * MINUTE,
+        KICKOFF,
+        KICKOFF + 60 * MINUTE,
+      ),
+    ).toBe(true)
+  })
+
+  it("a non-finite stop falls back to the 60-minute start rule", () => {
+    expect(
+      epgListingMatchesKickoff(KICKOFF - 30 * MINUTE, KICKOFF, Number.NaN),
+    ).toBe(true)
+    expect(
+      epgListingMatchesKickoff(KICKOFF - 61 * MINUTE, KICKOFF, Number.NaN),
+    ).toBe(false)
+    // A long block with an unknown end still needs the old rule:
+    // 135 minutes before kick-off, no stop, does not match.
+    expect(
+      epgListingMatchesKickoff(
+        KICKOFF - 135 * MINUTE,
+        KICKOFF,
+        undefined,
+      ),
+    ).toBe(false)
+  })
+})

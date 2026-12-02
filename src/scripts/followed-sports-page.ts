@@ -307,6 +307,50 @@ export function selectOnTvNowRows(
 
 
 /**
+ * Post-kick-off repeats are recorded, not possible
+ * (hub-station-fix, 2026-12-02): a POSSIBLE row airing after the
+ * kick-off of the same feed fixture is a repeat airing of that
+ * fixture, not an unconfirmed upcoming fixture — the 23:45 replay
+ * of Newcastle v Man Utd (kick-off 20:15) must not sit in
+ * Possible as if it were a match still to come, even though its
+ * title and description carry no replay/highlights marker word.
+ * The scan cannot know kick-off (it is feed-independent), so the
+ * hub drops them here, where the feed fixtures are in hand. Only
+ * POSSIBLE rows drop, and only against a fixture that already
+ * kicked off: a pre-match show + live broadcast pair can never
+ * demote the broadcast itself (the broadcast starts at or before
+ * kick-off, never after it). Without feed fixtures (feed not
+ * fetched yet) nothing drops — the safe default.
+ */
+export function dropPostKickoffPossibleRows(
+  split: SplitSportsFixtures,
+  feedFixtures: ReadonlyArray<FeedFixture>,
+): SplitSportsFixtures {
+  if (split.possible.length === 0 || feedFixtures.length === 0) {
+    return split
+  }
+  const kickedOff = feedFixtures.map((fixture) => ({
+    home: normaliseTeamName(fixture.home),
+    away: normaliseTeamName(fixture.away),
+    startMs: fixture.startMs,
+  }))
+  const isRepeat = (row: SportsFixture): boolean =>
+    kickedOff.some((fixture) => {
+      if (row.startMs <= fixture.startMs) return false
+      const rowHome = normaliseTeamName(row.teams[0])
+      const rowAway = normaliseTeamName(row.teams[1])
+      return (
+        (rowHome === fixture.home && rowAway === fixture.away) ||
+        (rowHome === fixture.away && rowAway === fixture.home)
+      )
+    })
+  const possible = split.possible.filter((row) => !isRepeat(row))
+  return possible.length === split.possible.length
+    ? split
+    : { ...split, possible }
+}
+
+/**
  * Fixed state precedence, mirroring the Guide's guideDataState
  * discipline: unfollowed > no-playlist > no-channels > failed >
  * loading > no-mapping > ready. A failed load with last-good data
@@ -364,7 +408,22 @@ export function buildSportsHubModel(input: SportsHubModelInput): SportsHubModel 
       ),
     }
   }
-  const split = splitSportsFixtures(scanResult.fixtures, input.nowMs)
+  // Hub-station-fix (2026-12-02): a possible row airing after the
+  // kick-off of the same feed fixture is a repeat, not a possible
+  // fixture — drop it from Possible (recorded in effect). Feed
+  // fixtures come from every source the model carries (the raw
+  // feed result plus the matched next/live rows), deduped by id.
+  const feedFixtures = new Map<string, FeedFixture>()
+  for (const fixture of input.feedResult?.fixtures ?? []) {
+    feedFixtures.set(fixture.id, fixture)
+  }
+  for (const row of [...(input.nextMatches ?? []), ...(input.liveMatches ?? [])]) {
+    feedFixtures.set(row.matched.fixture.id, row.matched.fixture)
+  }
+  const split = dropPostKickoffPossibleRows(
+    splitSportsFixtures(scanResult.fixtures, input.nowMs),
+    [...feedFixtures.values()],
+  )
   // Feed-first (0.11.26): on-TV-now comes from the feed's live +
   // pre-match fixtures (selectOnTvNowRows), never from the EPG scan
   // alone — an EPG programme on now (classic, replay, magazine

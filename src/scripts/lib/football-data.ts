@@ -376,6 +376,27 @@ const UNITED_ALIASES: ReadonlySet<string> = new Set([
 const TEAM_ALIASES: Record<string, string> = {
   "sporting clube de portugal": "sporting cp",
   "sporting lisbon": "sporting cp",
+  // Short names as written in programme guides, where the feed
+  // uses the full name (hub-station-fix, 2026-12-02): a guide
+  // listing "Newcastle" is Newcastle United, "Wolves" is
+  // Wolverhampton Wanderers — without these, the station match
+  // compares "newcastle" against "newcastle united" and misses.
+  // Keyed on the cleaned form below ("and" collapsed, leading
+  // "afc" stripped), so "Brighton & Hove Albion" and "Brighton
+  // and Hove Albion" both land on "brighton hove albion".
+  sporting: "sporting cp",
+  newcastle: "newcastle united",
+  "west ham": "west ham united",
+  leeds: "leeds united",
+  wolves: "wolverhampton wanderers",
+  brighton: "brighton hove albion",
+  tottenham: "tottenham hotspur",
+  spurs: "tottenham hotspur",
+  forest: "nottingham forest",
+  villa: "aston villa",
+  "man city": "manchester city",
+  palace: "crystal palace",
+  coventry: "coventry city",
 }
 
 export function normaliseTeamName(name: string): string {
@@ -385,6 +406,14 @@ export function normaliseTeamName(name: string): string {
     .replace(/\s+/g, " ")
     .trim()
     .replace(/\s+(fc|afc)$/, "")
+    // "Brighton & Hove Albion" and "Brighton and Hove Albion" are
+    // the same club: drop the word "and" so both clean to
+    // "brighton hove albion".
+    .replace(/\sand\s+/g, " ")
+    // The feed writes "AFC Bournemouth"; guides write
+    // "Bournemouth": drop a leading "afc" so both clean to
+    // "bournemouth".
+    .replace(/^afc\s+/, "")
   if (UNITED_ALIASES.has(cleaned)) return "manchester united"
   return TEAM_ALIASES[cleaned] ?? cleaned
 }
@@ -1351,6 +1380,11 @@ export interface EpgStationListing {
   home: string
   away: string
   startMs: number
+  /** Listing end (EPG stop). Present when the scan supplied it;
+   *  matchFixtureStation uses it for the containment rule — a
+   *  listing without an end falls back to the 60-minute start
+   *  rule (see epgListingMatchesKickoff). */
+  stopMs?: number
   channelName: string
   alsoOn?: string[]
 }
@@ -1372,9 +1406,9 @@ export interface MatchedFixture {
 
 /**
  * Match one feed fixture to EPG listings by (normalised teams,
- * order-insensitive, listing starts at kick-off or up to the
- * pre-match window before it — see epgListingMatchesKickoff).
- * The match is for the station only; the fixture itself is feed truth.
+ * order-insensitive, listing contains kick-off — see
+ * epgListingMatchesKickoff). The match is for the station only;
+ * the fixture itself is feed truth.
  */
 export function matchFixtureStation(
   fixture: FeedFixture,
@@ -1383,7 +1417,13 @@ export function matchFixtureStation(
   const home = normaliseTeamName(fixture.home)
   const away = normaliseTeamName(fixture.away)
   const match = listings.find((listing) => {
-    if (!epgListingMatchesKickoff(listing.startMs, fixture.startMs)) {
+    if (
+      !epgListingMatchesKickoff(
+        listing.startMs,
+        fixture.startMs,
+        listing.stopMs,
+      )
+    ) {
       return false
     }
     const listingHome = normaliseTeamName(listing.home)

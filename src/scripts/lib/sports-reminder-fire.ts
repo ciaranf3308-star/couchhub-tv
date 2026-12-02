@@ -86,7 +86,7 @@ export interface NextMatchRow {
  * Match feed fixtures to EPG listings for stations, and keep the
  * EPG fixture alongside each match so Watch can tune the real
  * listing. The station match is matchFixtureStations() (normalised
- * teams, start within the same minute); the EPG fixture is found
+ * teams, listing contains kick-off); the EPG fixture is found
  * with the same rule, so the two can never disagree about which
  * listing a match belongs to.
  *
@@ -97,9 +97,16 @@ export interface NextMatchRow {
  * broadcast — matching it would tune the user into a replay while
  * the real match plays elsewhere. Only a listing of the live
  * broadcast carries the station; when the guide has none, the row
- * is honestly Station TBC. (The live listing itself starts at
- * kick-off, so it is always in the window when the guide has it —
- * filtering recorded listings loses no station in practice.)
+ * is honestly Station TBC. (The live listing contains kick-off, so
+ * it is always in the window when the guide has it — filtering
+ * recorded listings loses no station in practice.)
+ *
+ * Hub-station-fix (2026-12-02): a post-kick-off airing of the
+ * same fixture is a repeat, not the broadcast, even without a
+ * replay/highlights marker word — the containment rule in
+ * epgListingMatchesKickoff excludes it (a listing starting after
+ * kick-off cannot contain kick-off), so the 23:45 replay of a
+ * 20:15 kick-off never supplies a station or a Watch target.
  */
 export function buildNextMatchRows(
   feedFixtures: ReadonlyArray<FeedFixture>,
@@ -113,6 +120,7 @@ export function buildNextMatchRows(
     home: fixture.teams[0],
     away: fixture.teams[1],
     startMs: fixture.startMs,
+    stopMs: fixture.stopMs,
     channelName: fixture.channelName,
     alsoOn: fixture.alsoOn.map((channel) => channel.channelName),
   }))
@@ -146,7 +154,13 @@ export function buildNextMatchRows(
     // only. The station string (from matchFixtureStation) and this
     // target therefore always agree on the primary.
     const candidates = liveFixtures.filter((candidate) => {
-      if (!epgListingMatchesKickoff(candidate.startMs, fixture.startMs)) {
+      if (
+        !epgListingMatchesKickoff(
+          candidate.startMs,
+          fixture.startMs,
+          candidate.stopMs,
+        )
+      ) {
         return false
       }
       const candidateHome = normaliseTeamName(candidate.teams[0])

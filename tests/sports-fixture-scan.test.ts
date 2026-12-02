@@ -1010,6 +1010,88 @@ describe("matchUnitedFixture — description matching (bug 3, 2026-11-21)", () =
       "Manchester United v Arsenal, Premier League, 1999.",
     )
   })
+
+  it("2 Dec 2026: 'Live: Premier League' + teams only in the description → POSSIBLE (Newcastle v Man Utd)", () => {
+    // The real Sky listing for Newcastle v Man Utd (kick-off
+    // 20:15): one 18:00–23:15 block titled "Live: Premier
+    // League", the teams named only in the description, no
+    // "v"/"vs" separator anywhere. The title path finds nothing;
+    // the description mention recovers the fixture as POSSIBLE —
+    // which is enough for a station match (the feed owns the
+    // fixture; the scan only supplies the station).
+    const match = matchUnitedFixture(
+      "Live: Premier League",
+      "Sky Sports Premier League HD",
+      "Sports",
+      "Mauricio Pochettino's Manchester United make a midweek trip to Tyneside following Sunday's miserable defeat, facing Newcastle.",
+    )
+    expect(match).not.toBeNull()
+    expect(match!.tier).toBe("possible")
+    expect(match!.squad).toBe("first-team")
+    expect(match!.classification.teams).toEqual([
+      "Manchester United",
+      "Newcastle",
+    ])
+  })
+
+  it("2 Dec 2026: the 23:45 replay has no marker word, so it is POSSIBLE too — the hub drops it by kick-off, not by tier", () => {
+    // The replay listing ("Premier League", 23:45–00:15) names
+    // both clubs in its description with no replay/highlights
+    // marker, so the classifier cannot mark it recorded. It must
+    // never become a station or a Possible fixture — that is the
+    // hub's post-kick-off rule (dropPostKickoffPossibleRows),
+    // pinned here so a future marker change cannot silently
+    // re-admit it as a fixture.
+    const match = matchUnitedFixture(
+      "Premier League",
+      "Sky Sports Premier League HD",
+      "Sports",
+      "Newcastle United play host to Manchester United at St James' Park in the Premier League.",
+    )
+    expect(match).not.toBeNull()
+    expect(match!.tier).toBe("possible")
+    expect(match!.classification.teams).toEqual([
+      "Manchester United",
+      "Newcastle United",
+    ])
+  })
+
+  it("scan: the 2 Dec 18:00 live block reaches the result as a POSSIBLE row with its stop time", () => {
+    const nowMs = Date.UTC(2026, 11, 2, 20, 11, 0)
+    const start = Date.UTC(2026, 11, 2, 18, 0, 0)
+    const stop = Date.UTC(2026, 11, 2, 23, 15, 0)
+    const state = epgState(
+      [
+        {
+          id: "sky-pl-hd",
+          name: "Sky Sports Premier League HD",
+          programmes: [
+            programme(
+              start,
+              stop,
+              "Live: Premier League",
+              "Mauricio Pochettino's Manchester United make a midweek trip to Tyneside following Sunday's miserable defeat, facing Newcastle.",
+            ),
+          ],
+        },
+      ],
+      nowMs,
+    )
+    const result = scanSportsFixtures(
+      [channel(101, "Sky Sports Premier League HD", "sky-pl-hd")],
+      state,
+      {},
+      "pl1",
+      nowMs,
+    )
+    expect(result.fixtures).toHaveLength(1)
+    const fixture = result.fixtures[0]!
+    expect(fixture.tier).toBe("possible")
+    expect(fixture.teams).toEqual(["Manchester United", "Newcastle"])
+    expect(fixture.channelName).toBe("Sky Sports Premier League HD")
+    expect(fixture.startMs).toBe(start)
+    expect(fixture.stopMs).toBe(stop)
+  })
 })
 
 describe("sportsFixtureLiveBadge — ON NOW vs LIVE (bug 4a, 2026-11-21)", () => {
