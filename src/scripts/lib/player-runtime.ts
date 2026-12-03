@@ -38,6 +38,7 @@ import {
   type PlaybackTelemetry,
   type ResolvedEngine,
 } from "@/scripts/lib/player-telemetry.js"
+import type { HlsLoaderState } from "@/scripts/lib/livetv-start-timeout.ts"
 
 export type PlayerBackend = "videojs" | "artplayer" | "shaka" | "mpv" | "vlc"
 export type ExternalPlayerKind = "mpv" | "vlc"
@@ -80,6 +81,8 @@ export interface VjsLikeHandle {
   userActive?(active: boolean): void
   /** What we learned about the current stream - feeds failure classification. */
   codecInfo?(): PlaybackCodecInfo
+  /** What the hls.js loader is doing right now (null when no hls.js loader is active); feeds the buffering-chip detail. */
+  loaderState?(): HlsLoaderState
   /** The actual <video> element rendering playback - artplayer/shaka mount their own, distinct from the element passed to mountPlayer(). */
   getMediaElement?(): HTMLVideoElement | null
   /** Shifts subtitle timing by delta seconds; null if no subtitle track showing. */
@@ -1169,6 +1172,11 @@ const PARSE_ERROR_LIMIT = 24
 const PARSE_ERROR_WINDOW_MS = 4000
 const PARSE_ERROR_PROGRESS_S = 1.5
 
+// Last hls.js load phase per live hls instance, for the buffering chip:
+// a tune stuck waiting can say what it is waiting on instead of just
+// "Buffering…". WeakMap so a destroyed instance drops its entry.
+const hlsLoaderStates = new WeakMap<object, HlsLoaderState>()
+
 function attachHlsToVideo(
   Hls: any,
   video: HTMLVideoElement,
@@ -1263,6 +1271,22 @@ function attachHlsToVideo(
     const audioCodec = data?.audio?.levelCodec || data?.audio?.codec
     if (audioCodec) codecState.audioCodec = String(audioCodec)
   })
+  // Loader state for the buffering chip: the last hls.js load phase, so
+  // a tune stuck waiting can say what it is waiting on. hls.js re-emits
+  // these on every (re)load, so the state tracks the current attempt.
+  const noteLoaderState = (state: HlsLoaderState) => {
+    if (active.get() !== hls) return
+    hlsLoaderStates.set(hls, state)
+  }
+  hls.on(Hls.Events.MANIFEST_LOADING, () => noteLoaderState("manifest"))
+  hls.on(Hls.Events.MANIFEST_LOADED, () => noteLoaderState("level"))
+  hls.on(Hls.Events.LEVEL_LOADING, () => noteLoaderState("level"))
+  hls.on(Hls.Events.LEVEL_LOADED, () => noteLoaderState("fragment"))
+  hls.on(Hls.Events.FRAG_LOADING, () => noteLoaderState("fragment"))
+  hls.on(Hls.Events.FRAG_LOADED, () => noteLoaderState("buffering"))
+  hls.on(Hls.Events.KEY_LOADING, () => noteLoaderState("key"))
+  hls.on(Hls.Events.KEY_LOADED, () => noteLoaderState("fragment"))
+  hls.on(Hls.Events.BUFFER_APPENDED, () => noteLoaderState("buffering"))
   if (telemetry) {
     hls.on("hlsLevelSwitched", (_event: unknown, data: any) => {
       if (active.get() !== hls) return
@@ -2137,6 +2161,9 @@ async function mountVideoJs(
     codecInfo() {
       return { ...codecState }
     },
+    loaderState() {
+      return activeHls ? (hlsLoaderStates.get(activeHls) ?? null) : null
+    },
     getMediaElement() {
       return getUnderlyingVideo() ?? videoEl
     },
@@ -2591,6 +2618,9 @@ async function mountArtPlayer(videoEl: HTMLVideoElement, options: MountOptions =
     },
     codecInfo() {
       return { ...codecState }
+    },
+    loaderState() {
+      return activeHls ? (hlsLoaderStates.get(activeHls) ?? null) : null
     },
     getMediaElement() {
       return art.video ?? null
