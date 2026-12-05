@@ -2583,7 +2583,13 @@ async function mountEmbeddedPlayer(backend, opts) {
           return
         }
         // The same demuxer on the same container fails the same way; escalate to the verdict instead.
-        if (isParseFailureDetail(vjs?.codecInfo?.()?.errorDetail)) {
+        // 0.11.30: an audio track hls.js proved undecodable with no usable
+        // rendition left is equally doomed — retrying the same mount just
+        // replays the ~2s-picture loop once more before the same verdict.
+        if (
+          isParseFailureDetail(vjs?.codecInfo?.()?.errorDetail) ||
+          vjs?.codecInfo?.()?.audioCodecDoomed
+        ) {
           giveUpOnPlayback(ctx)
           return
         }
@@ -3701,10 +3707,11 @@ function canUseAudioProxy(ctx) {
     audioProxyAvailable &&
     !!ctx?.isLive &&
     !catchupSession &&
-    !audioProxyBypassSet.has(ctx.streamId) &&
-    // The proxy pipes the fetched body into ffmpeg's mpegts demuxer; an HLS
-    // playlist URL feeds it playlist text and dies instantly. Raw TS only.
-    !isHlsSource(ctx?.src)
+    !audioProxyBypassSet.has(ctx.streamId)
+    // 0.11.30: HLS sources are allowed — the proxy no longer pipes the
+    // fetched body into ffmpeg's mpegts demuxer (playlist text died
+    // instantly there); it hands the playlist URL to ffmpeg, whose own
+    // HLS demuxer pulls the segments and the audio is transcoded to AAC.
   )
 }
 
@@ -4627,7 +4634,13 @@ async function play(streamId, name, reason = "user") {
 
   if (useAudioProxy) {
     const proxyUserAgent = channelHeaders?.userAgent || getUserAgent() || null
-    const proxySession = await startAudioTranscode(src, proxyUserAgent)
+    // 0.11.30: the proxy takes HLS playlists directly (ffmpeg reads the
+    // manifest); raw TS keeps the existing piped-body mode.
+    const proxySession = await startAudioTranscode(
+      src,
+      proxyUserAgent,
+      isHlsSource(src) ? "hls" : "ts",
+    )
     audioProxyOneShotFixSet.delete(streamId)
     if (myRequest !== catchupRequestSeq) {
       if (proxySession) void stopAudioTranscode(proxySession.sessionId)

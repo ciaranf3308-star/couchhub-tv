@@ -106,6 +106,14 @@ if (audioProxyPlatformAvailable && typeof document !== "undefined") {
 export async function startAudioTranscode(
   streamUrl: string,
   userAgent?: string | null,
+  /**
+   * How the Rust side feeds ffmpeg: "ts" pipes the fetched raw-TS body into
+   * ffmpeg stdin (the original mode); "hls" hands the playlist URL to
+   * ffmpeg, whose own HLS demuxer pulls the segments (0.11.30 — the
+   * piped-body mode cannot take a playlist: playlist text dies instantly
+   * in ffmpeg's mpegts demuxer).
+   */
+  inputKind: "hls" | "ts" = "ts",
 ): Promise<AudioTranscodeSession | null> {
   if (!audioProxyPlatformAvailable) return null
   try {
@@ -121,6 +129,7 @@ export async function startAudioTranscode(
       userAgent: effectiveUserAgent,
       authorization,
       ffmpegPath: getFfmpegPath() || null,
+      inputKind,
     })) as { sessionId?: string; localUrl?: string }
     if (!result?.sessionId || !result?.localUrl) {
       throw new Error("register_audio_transcode returned an unexpected shape")

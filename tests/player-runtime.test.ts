@@ -12,6 +12,7 @@ import {
   manifestKindFromExtension,
   shouldPreferNativeHls,
   androidHandoffKindFor,
+  isUnrecoverableAudioCodecError,
 } from "../src/scripts/lib/player-runtime"
 
 const SRC = "https://example.com/live/u/p/1.m3u8"
@@ -344,5 +345,42 @@ describe("androidHandoffKindFor", () => {
 
   it("routes mpv to the system chooser, since MPV has no Android build", () => {
     expect(androidHandoffKindFor("mpv")).toBe("system")
+  })
+})
+
+describe("isUnrecoverableAudioCodecError", () => {
+  // 0.11.30: an audio add-codec error is only doomed when hls.js has
+  // already removed every rendition carrying that codec. Anything else
+  // can still recover in-engine and must keep playing.
+  const audioAddCodec = {
+    details: "bufferAddCodecError",
+    sourceBufferName: "audio",
+    usableLevelCount: 0,
+  }
+
+  it("convicts an audio add-codec error with no usable level left", () => {
+    expect(isUnrecoverableAudioCodecError(audioAddCodec)).toBe(true)
+  })
+
+  it("spares the mount when a usable level survives (mixed-codec manifest)", () => {
+    expect(isUnrecoverableAudioCodecError({ ...audioAddCodec, usableLevelCount: 2 })).toBe(false)
+  })
+
+  it("spares video-track add-codec errors (HEVC has its own verdict path)", () => {
+    expect(isUnrecoverableAudioCodecError({ ...audioAddCodec, sourceBufferName: "video" })).toBe(false)
+  })
+
+  it("spares the combined audiovideo buffer (hls.js may still switch level)", () => {
+    expect(isUnrecoverableAudioCodecError({ ...audioAddCodec, sourceBufferName: "audiovideo" })).toBe(false)
+  })
+
+  it("spares other non-fatal errors", () => {
+    expect(isUnrecoverableAudioCodecError({ ...audioAddCodec, details: "bufferAppendError" })).toBe(false)
+    expect(isUnrecoverableAudioCodecError({ ...audioAddCodec, details: "fragParsingError" })).toBe(false)
+  })
+
+  it("spares missing details", () => {
+    expect(isUnrecoverableAudioCodecError({ ...audioAddCodec, details: null })).toBe(false)
+    expect(isUnrecoverableAudioCodecError({ ...audioAddCodec, sourceBufferName: null })).toBe(false)
   })
 })
