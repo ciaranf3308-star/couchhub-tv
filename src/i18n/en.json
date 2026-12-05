@@ -1007,6 +1007,8 @@
   "stream.failure.nativeFallback": "This channel's format isn't supported by the built-in player. Opening in the native player…",
   "stream.failure.parseFailed": "The built-in player couldn't read this channel's stream. It usually still plays in an external player (MPV/VLC).",
   "stream.failure.connectionLimit": "The TV provider isn't accepting a new channel right now. Wait a moment and try again.",
+  "stream.failure.starving": "This channel keeps stopping — the stream is arriving too slowly to play smoothly. The provider's server may be struggling right now.",
+  "stream.failure.starvingAudioSuffix": "There's also no sound: this channel's audio ({codec}) can't be decoded by the built-in player.",
   "stream.failure.connectionLimitRetrying": "The provider is busy — releasing the old channel and retrying…",
   "stream.audioFix.action": "Fix audio",
   "stream.audioFix.fixing": "Fixing audio…",
