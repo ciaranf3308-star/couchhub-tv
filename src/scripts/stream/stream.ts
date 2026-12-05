@@ -81,6 +81,15 @@ import {
   isMpegAudioCodecString,
 } from "@/scripts/lib/codec-hints.ts"
 import { ensureHevcDecodable, isWindowsDesktop } from "@/scripts/lib/hevc-extension.ts"
+import {
+  BUFFERING_LOADER_DETAIL_AFTER_MS,
+  BUFFERING_LOADER_DETAIL_TICK_MS,
+  LIVE_START_TIMEOUT_MS,
+  createLiveStartTimeout,
+  loaderDetailKey,
+  shouldShowBufferingDetail,
+} from "@/scripts/lib/livetv-start-timeout.ts"
+import { createLiveStarvationWatch } from "@/scripts/lib/livetv-starvation-watch.ts"
 import { applyStreamHeaders } from "@/scripts/lib/stream-headers.ts"
 import { renderProviderError } from "@/scripts/lib/provider-error.js"
 import { toast, toastError } from "@/scripts/lib/toast.js"
@@ -2049,6 +2058,76 @@ let tuningOverlaySentinel = null
 let stallSentinel = null
 let bufferingShownAt = 0
 let bufferingHideTimer = null
+// Absolute bound on tune → first data (0.11.28 follow-up): a tune that
+// never gets first data falls through every event-armed watchdog, so
+// this timer is the backstop. It routes through giveUpOnPlayback(),
+// which shows the failure panel (and keeps the connection-limit
+// auto-retry). Armed in play(), disarmed on first data / error / give-up.
+const liveStartTimeout = createLiveStartTimeout({
+  onTimeout: (seq) => {
+    const ctx = lastPlayContext
+    if (!ctx || ctx.seq !== seq || ctx.started) return
+    log.warn("[xt:livetv] no first data within the start timeout - giving up", {
+      streamId: ctx.streamId,
+      timeoutMs: LIVE_START_TIMEOUT_MS,
+    })
+    getPlayerInsights().record("giveup", "start-timeout")
+    giveUpOnPlayback(ctx)
+  },
+})
+// Mid-playback starvation watch (0.11.29): after first data, a stream
+// that plays in ~2s bursts between stalls falls through every other
+// guard — the stall sentinel needs 30s of continuous stall, the
+// progress watch needs a frozen playhead, the dead-audio/dead-video
+// watchdogs re-arm on every `playing`. This watches the play/stall
+// duty cycle instead: no sustained stretch of playback inside the
+// window means the stream is starving. First episode re-tunes through
+// the existing stall-retune budget (a wedged loader can heal); the
+// second escalates to giveUpOnPlayback() so the loop ends on the
+// failure panel with a retry action. Armed per tune (idempotent per
+// seq — re-arming must not reset the window), disarmed on give-up /
+// error / tune change.
+function readStarvationSample() {
+  const wrap = getPlayerWrap()
+  if (!wrap || wrap.dataset.radioMode === "on") return null
+  const video = vjs?.getMediaElement?.() ?? wrap.querySelector("video")
+  if (!video) return null
+  return {
+    paused: video.paused,
+    ended: video.ended,
+    seeking: video.seeking,
+    currentTime: video.currentTime || 0,
+    readyState: video.readyState,
+  }
+}
+const liveStarvationWatch = createLiveStarvationWatch({
+  readState: readStarvationSample,
+  onStarved: (seq, attempt) => {
+    const ctx = lastPlayContext
+    if (!ctx || ctx.seq !== seq || !ctx.started || !vjs) return
+    log.warn("[xt:livetv] stream starving - no sustained playback in the window", {
+      streamId: ctx.streamId,
+      attempt,
+    })
+    getPlayerInsights().record("giveup", "starvation")
+    if (attempt < 2) {
+      performStallRetune("starvation-watch")
+      return
+    }
+    ctx.starved = true
+    giveUpOnPlayback(ctx)
+  },
+})
+function armStarvationWatch() {
+  const ctx = lastPlayContext
+  if (!ctx || !ctx.isLive || catchupSession) return
+  liveStarvationWatch.arm(ctx.seq)
+}
+function clearStarvationWatch() {
+  liveStarvationWatch.disarm()
+}
+// Refreshes the buffering chip's loader detail while a tune waits.
+let bufferingDetailTimer: ReturnType<typeof setInterval> | null = null
 let timeshiftChipLastUpdateAt = 0
 let timeshiftChipControlsActive = true
 let timeshiftChipIdleTimer: ReturnType<typeof setTimeout> | null = null
@@ -2227,6 +2306,9 @@ function giveUpOnPlayback(ctx) {
   hideTuningOverlay()
   hideBufferingChip()
   clearStallSentinel()
+  liveStartTimeout.disarm()
+  clearStarvationWatch()
+  clearBufferingDetailTimer()
   clearDeadVideoWatchdog()
   clearDeadAudioWatchdog()
   clearStartWedgeWatch()
@@ -2397,9 +2479,11 @@ async function mountEmbeddedPlayer(backend, opts) {
     hideTuningOverlay()
     hideBufferingChip()
     clearStallSentinel()
+    liveStartTimeout.markStarted()
     hidePlaybackFailurePanel()
     armDeadVideoWatchdog()
     armDeadAudioWatchdog()
+    armStarvationWatch()
   })
   vjs.on("waiting", () => {
     log.info("[xt:livetv] waiting (buffer underrun)", { streamId: lastPlayContext?.streamId ?? null })
@@ -2478,6 +2562,8 @@ async function mountEmbeddedPlayer(backend, opts) {
     })
     getPlayerInsights().record("error", `${err?.code ?? "?"} ${err?.message ?? ""}`.trim())
     // Stops a timer armed by an earlier "playing" from firing against the mount we're replacing.
+    liveStartTimeout.disarm()
+    clearStarvationWatch()
     clearDeadVideoWatchdog()
     clearDeadAudioWatchdog()
     if (!ctx.retried) {
@@ -3076,9 +3162,11 @@ function showBufferingChip() {
     playerWrap.appendChild(chip)
   }
   bufferingShownAt = Date.now()
+  ensureBufferingDetailTimer()
 }
 
 function hideBufferingChip() {
+  clearBufferingDetailTimer()
   const playerWrap = document.getElementById("player")?.parentElement
   const chip = playerWrap?.querySelector("[data-buffering-chip]")
   if (!chip) return
@@ -3090,6 +3178,47 @@ function hideBufferingChip() {
     chip.remove()
     bufferingHideTimer = null
   }, wait)
+}
+
+function clearBufferingDetailTimer() {
+  if (bufferingDetailTimer) {
+    clearInterval(bufferingDetailTimer)
+    bufferingDetailTimer = null
+  }
+}
+
+function ensureBufferingDetailTimer() {
+  if (bufferingDetailTimer) return
+  bufferingDetailTimer = setInterval(
+    updateBufferingChipDetail,
+    BUFFERING_LOADER_DETAIL_TICK_MS,
+  )
+}
+
+// After 20s of continuous buffering the chip names what the loader is
+// doing (or how long it has waited when there is no hls.js loader), so
+// a stalled tune reads as "still trying" instead of a frozen pill.
+function updateBufferingChipDetail() {
+  const playerWrap = document.getElementById("player")?.parentElement
+  const chip = playerWrap?.querySelector("[data-buffering-chip]")
+  if (!chip) {
+    clearBufferingDetailTimer()
+    return
+  }
+  if (
+    !shouldShowBufferingDetail(
+      bufferingShownAt,
+      Date.now(),
+      BUFFERING_LOADER_DETAIL_AFTER_MS,
+    )
+  )
+    return
+  const loaderState = vjs?.loaderState?.() ?? null
+  const key = loaderDetailKey(loaderState)
+  const detail = key
+    ? t(key)
+    : `${Math.floor((Date.now() - bufferingShownAt) / 1000)}s`
+  chip.textContent = `${t("stream.buffering")} · ${detail}`
 }
 
 function formatWallClock(utcMs: number): string {
@@ -3441,7 +3570,14 @@ function armDeadVideoWatchdog() {
     const dropped = droppedFrameCount(video)
     // Black can mean zero decodes, or a GDR stream decoding and discarding every frame.
     const everyFrameDropped = isDroppingEveryFrame(frames, dropped)
-    if (frames === null) return
+    if (frames === null) {
+      // No frame count yet — nothing to judge. Keep watching while the
+      // check budget remains instead of letting this first check kill
+      // the watch on a stalled start; the start timeout is the backstop.
+      attempts++
+      if (attempts < DEAD_VIDEO_MAX_CHECKS) schedule()
+      return
+    }
     if (frames > 0 && !everyFrameDropped) {
       // Too few frames to judge the dropped ratio yet - look again while attempts remain.
       if (frames < DROPPED_FRAME_MIN_SAMPLE && attempts < DEAD_VIDEO_MAX_CHECKS) {
@@ -3453,7 +3589,13 @@ function armDeadVideoWatchdog() {
       nativeRelatchAttempts.delete(ctx.streamId)
       return
     }
-    if (video.videoWidth === 0 && video.videoHeight === 0) return
+    if (video.videoWidth === 0 && video.videoHeight === 0) {
+      // No dimensions yet — nothing to judge. Keep watching while the
+      // check budget remains; the start timeout is the backstop.
+      attempts++
+      if (attempts < DEAD_VIDEO_MAX_CHECKS) schedule()
+      return
+    }
     attempts++
     const playedEnough =
       (video.currentTime || 0) - baselineTime >= DEAD_VIDEO_MIN_PLAYED_S
@@ -3635,8 +3777,21 @@ function armDeadAudioWatchdog() {
     })
     if (!audioDead) return
     const frames = decodedFrameCount(video)
-    if (frames === null || frames === 0) return
-    if (video.videoWidth === 0) return
+    if (frames === null || frames === 0) {
+      // No video frames yet — nothing to judge the audio against. Keep
+      // watching while the check budget remains; the start timeout is
+      // the backstop.
+      attempts++
+      if (attempts < DEAD_AUDIO_MAX_CHECKS) schedule()
+      return
+    }
+    if (video.videoWidth === 0) {
+      // No dimensions yet — nothing to judge. Keep watching while the
+      // check budget remains.
+      attempts++
+      if (attempts < DEAD_AUDIO_MAX_CHECKS) schedule()
+      return
+    }
     attempts++
     // Frame count also qualifies so a stuttering stream (slow currentTime) still gets verdicts.
     const playedEnough =
@@ -3654,6 +3809,10 @@ function armDeadAudioWatchdog() {
       audioCodec: info.audioCodec,
     })
     const audioUnsupported = isUnsupportedAudioCodec(info.audioCodec)
+    // Record the verdict on the tune context so a later give-up (e.g.
+    // the starvation watch) can name the missing audio in the failure
+    // panel instead of leaving it as a transient toast.
+    ctx.audioSilent = { codec: info.audioCodec ?? null, unsupported: audioUnsupported }
     // AVFoundation has the decoders MSE lacks, so remount rather than just warn.
     if (
       isMacOS &&
@@ -3764,7 +3923,21 @@ function showPlaybackFailurePanel(ctx, opts = {}) {
     errorDetail: info.errorDetail,
   })
   let reason
-  if (failure.kind === "hevc") {
+  if (ctx.starved) {
+    // The stream played in bursts but never sustained playback — the
+    // segments are arriving too slowly, not undecodable. Say so
+    // plainly instead of the generic connection copy, and name the
+    // missing audio too when the dead-audio watchdog already proved
+    // it (its toast is long gone by the time this panel shows).
+    reason = t("stream.failure.starving")
+    if (ctx.audioSilent) {
+      reason +=
+        " " +
+        t("stream.failure.starvingAudioSuffix", {
+          codec: describeAudioCodec(ctx.audioSilent.codec),
+        })
+    }
+  } else if (failure.kind === "hevc") {
     reason = failure.codec
       ? t("stream.failure.hevcConfirmed")
       : t("stream.error.hevcHint")
@@ -4186,6 +4359,7 @@ function releaseLocalPlaybackForHandoff() {
   try { vjs?.pause?.() } catch {}
   try { vjs?.reset?.() } catch {}
   clearStallSentinel()
+  clearStarvationWatch()
   clearDeadVideoWatchdog()
   clearDeadAudioWatchdog()
   hidePlaybackFailurePanel()
@@ -4244,6 +4418,7 @@ async function play(streamId, name, reason = "user") {
   hidePlaybackFailurePanel()
   clearDeadVideoWatchdog()
   clearDeadAudioWatchdog()
+  clearStarvationWatch()
   catchupSession = null
   catchupAutoRetryCount = 0
   catchupSeekRemountCount = 0
@@ -4493,6 +4668,8 @@ async function play(streamId, name, reason = "user") {
     started: false,
     nativeFallbackTried: false,
     audioClockWedge: false,
+    starved: false,
+    audioSilent: null as { codec: string | null; unsupported: boolean } | null,
     mime: mountMime,
     isLive: true,
     audioProxied,
@@ -4541,6 +4718,13 @@ async function play(streamId, name, reason = "user") {
     })
   }
   armStartWedgeWatch()
+  liveStartTimeout.arm(seq)
+  // The dead-video/dead-audio watchdogs also arm on "playing", but a
+  // tune that never gets first data never fires it — arm them at mount
+  // too so a stalled start is already being watched.
+  armDeadVideoWatchdog()
+  armDeadAudioWatchdog()
+  armStarvationWatch()
   applyVideoScale()
   pushDiscordPresence(channel || { id: streamId, name }, "live")
   externalPlaybackActive = false
@@ -4770,6 +4954,7 @@ async function playCatchup(channel, opts) {
   hidePlaybackFailurePanel()
   clearDeadVideoWatchdog()
   clearDeadAudioWatchdog()
+  clearStarvationWatch()
   clearRadioMode()
 
   // A different channel (or no active session) is a fresh pick, not a same-session remount/auto-advance - don't let stale strikes leak in.
