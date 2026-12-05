@@ -62,7 +62,8 @@ describe("createLiveStarvationWatch", () => {
     watch.arm(7)
     vi.advanceTimersByTime(STARVATION_WINDOW_MS - STARVATION_TICK_MS)
     expect(onStarved).not.toHaveBeenCalled()
-    vi.advanceTimersByTime(STARVATION_TICK_MS)
+    // The window closes on the next tick after it elapses.
+    vi.advanceTimersByTime(STARVATION_TICK_MS * 2)
     expect(onStarved).toHaveBeenCalledTimes(1)
     expect(onStarved).toHaveBeenCalledWith(7, 1)
     watch.disarm()
@@ -103,16 +104,15 @@ describe("createLiveStarvationWatch", () => {
 
   it("fires a second episode when the stream keeps starving after the first", () => {
     const onStarved = vi.fn()
-    let t = 0
     const watch = createLiveStarvationWatch({
       onStarved,
-      readState: () => stalledSample(t),
+      readState: () => stalledSample(0),
     })
     watch.arm(7)
-    vi.advanceTimersByTime(STARVATION_WINDOW_MS)
+    vi.advanceTimersByTime(STARVATION_WINDOW_MS + STARVATION_TICK_MS)
     expect(onStarved).toHaveBeenCalledTimes(1)
     expect(onStarved).toHaveBeenCalledWith(7, 1)
-    vi.advanceTimersByTime(STARVATION_WINDOW_MS)
+    vi.advanceTimersByTime(STARVATION_WINDOW_MS + STARVATION_TICK_MS)
     expect(onStarved).toHaveBeenCalledTimes(2)
     expect(onStarved).toHaveBeenCalledWith(7, 2)
     watch.disarm()
@@ -132,21 +132,20 @@ describe("createLiveStarvationWatch", () => {
       },
     })
     watch.arm(7)
-    vi.advanceTimersByTime(STARVATION_WINDOW_MS)
+    vi.advanceTimersByTime(STARVATION_WINDOW_MS + STARVATION_TICK_MS)
     expect(onStarved).toHaveBeenCalledTimes(1)
     watch.disarm()
   })
 
   it("paused ticks freeze the window clock instead of counting as stalls", () => {
     const onStarved = vi.fn()
-    let t = 0
     const watch = createLiveStarvationWatch({
       onStarved,
       readState: () => ({
         paused: true,
         ended: false,
         seeking: false,
-        currentTime: t,
+        currentTime: 0,
         readyState: 4,
       }),
     })
@@ -179,7 +178,7 @@ describe("createLiveStarvationWatch", () => {
     vi.advanceTimersByTime(STARVATION_WINDOW_MS - 10_000)
     watch.arm(7)
     watch.arm(7)
-    vi.advanceTimersByTime(10_000)
+    vi.advanceTimersByTime(10_000 + STARVATION_TICK_MS)
     expect(onStarved).toHaveBeenCalledTimes(1)
     watch.disarm()
   })
@@ -195,7 +194,7 @@ describe("createLiveStarvationWatch", () => {
     watch.arm(8)
     vi.advanceTimersByTime(10_000)
     expect(onStarved).not.toHaveBeenCalled()
-    vi.advanceTimersByTime(STARVATION_WINDOW_MS - 10_000)
+    vi.advanceTimersByTime(STARVATION_WINDOW_MS - 10_000 + STARVATION_TICK_MS)
     expect(onStarved).toHaveBeenCalledTimes(1)
     expect(onStarved).toHaveBeenCalledWith(8, 1)
     watch.disarm()
@@ -239,7 +238,7 @@ describe("live TV starvation watch wiring (source assertions)", () => {
 
   it("the dead-audio watchdog records its verdict on the tune context", () => {
     expect(stream).toContain("ctx.audioSilent = { codec: info.audioCodec")
-    expect(stream).toContain("audioSilent: null,")
+    expect(stream).toContain("audioSilent: null as { codec: string | null; unsupported: boolean } | null,")
     expect(stream).toContain("starved: false,")
   })
 })

@@ -87,11 +87,12 @@ export function createLiveStarvationWatch(opts: {
       if (continuousPlayedMs >= sustainedPlayMs) {
         // Healthy: a sustained stretch resets the observation window.
         resetWindow()
+        return
       }
-      return
+    } else {
+      // Stalled: no advance (or not enough data to play) breaks the stretch.
+      continuousPlayedMs = 0
     }
-    // Stalled: no advance (or not enough data to play) breaks the stretch.
-    continuousPlayedMs = 0
     if (windowElapsedMs < windowMs) return
     attempt += 1
     const seq = armedSeq
