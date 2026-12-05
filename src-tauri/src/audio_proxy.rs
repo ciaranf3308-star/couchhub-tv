@@ -166,6 +166,10 @@ pub async fn register_audio_transcode(
     user_agent: Option<String>,
     authorization: Option<String>,
     ffmpeg_path: Option<String>,
+    // 0.11.30: "hls" hands the playlist URL to ffmpeg (its HLS demuxer pulls
+    // the segments); anything else keeps the piped raw-TS body. Optional so
+    // older callers keep the TS behaviour.
+    input_kind: Option<String>,
 ) -> Result<RegisterAudioTranscodeResponse, String> {
     let parsed = tauri::Url::parse(&url).map_err(|e| format!("OTHER:{e}"))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -180,10 +184,23 @@ pub async fn register_audio_transcode(
     let resolved_ffmpeg_path = resolve_and_cache_ffmpeg(&state, ffmpeg_path).await?;
     let port = ensure_server_started(&state).await?;
 
+    // HLS mode: ffmpeg reads the playlist itself, so there is no stdin
+    // pipe and no Rust fetch task — the URL (credential-free; the JS side
+    // strips userinfo) goes on ffmpeg's argv with auth as -headers.
+    let hls_input = matches!(input_kind.as_deref(), Some("hls"));
+    let ffmpeg_args = if hls_input {
+        build_ffmpeg_hls_input_args(&url, user_agent.as_deref(), authorization.as_deref())
+    } else {
+        build_ffmpeg_args()
+    };
     let mut command = TokioCommand::new(&resolved_ffmpeg_path);
     command
-        .args(build_ffmpeg_args())
-        .stdin(Stdio::piped())
+        .args(ffmpeg_args)
+        .stdin(if hls_input {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -195,10 +212,16 @@ pub async fn register_audio_transcode(
     let mut child = command
         .spawn()
         .map_err(|e| format!("OTHER:failed to spawn ffmpeg: {e}"))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "OTHER:ffmpeg stdin unavailable".to_string())?;
+    let stdin = if hls_input {
+        None
+    } else {
+        Some(
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| "OTHER:ffmpeg stdin unavailable".to_string())?,
+        )
+    };
     let stdout = child
         .stdout
         .take()
@@ -226,19 +249,24 @@ pub async fn register_audio_transcode(
     });
 
     // Redirects are followed by hand so the User-Agent survives every hop.
-    let http_client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    let fetch_handle = spawn_fetch_task(
-        app.clone(),
-        session.clone(),
-        http_client,
-        url,
-        user_agent,
-        authorization,
-        stdin,
-    );
+    // HLS mode has no fetch task: ffmpeg follows redirects itself.
+    let fetch_handle = if hls_input {
+        None
+    } else {
+        let http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Some(spawn_fetch_task(
+            app.clone(),
+            session.clone(),
+            http_client,
+            url,
+            user_agent,
+            authorization,
+            stdin.expect("piped stdin in TS mode"),
+        ))
+    };
     let output_handle = spawn_output_task(session.clone(), stdout, first_byte_tx);
     let stderr_handle = spawn_stderr_task(session.clone(), stderr);
     {
@@ -246,7 +274,9 @@ pub async fn register_audio_transcode(
             .io_tasks
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        tasks.push(fetch_handle);
+        if let Some(fetch_handle) = fetch_handle {
+            tasks.push(fetch_handle);
+        }
         tasks.push(output_handle);
         tasks.push(stderr_handle);
     }
@@ -342,19 +372,8 @@ fn generate_token() -> String {
 // ffmpeg argv (pure, unit-tested)
 // ---------------------------------------------------------------------------
 
-fn build_ffmpeg_args() -> Vec<String> {
+fn build_ffmpeg_tail_args() -> Vec<String> {
     [
-        "-hide_banner",
-        "-loglevel",
-        "warning",
-        "-fflags",
-        "nobuffer",
-        "-probesize",
-        "1000000",
-        "-analyzeduration",
-        "1000000",
-        "-i",
-        "pipe:0",
         "-map",
         "0:v:0",
         "-map",
@@ -382,6 +401,77 @@ fn build_ffmpeg_args() -> Vec<String> {
     .into_iter()
     .map(str::to_string)
     .collect()
+}
+
+fn build_ffmpeg_args() -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-fflags",
+        "nobuffer",
+        "-probesize",
+        "1000000",
+        "-analyzeduration",
+        "1000000",
+        "-i",
+        "pipe:0",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect::<Vec<String>>();
+    args.extend(build_ffmpeg_tail_args());
+    args
+}
+
+// 0.11.30: HLS input mode. The piped-body mode cannot take a playlist URL —
+// playlist text dies instantly in ffmpeg's mpegts demuxer — so for HLS the
+// playlist URL goes to ffmpeg directly and its own HLS demuxer pulls the
+// segments. The URL carries no credentials (the JS side strips userinfo and
+// passes it separately); Authorization/User-Agent ride `-headers`, which
+// must precede `-i`. Header values are sanitised: a CR/LF in a value would
+// smuggle extra headers into ffmpeg's upstream request.
+fn sanitize_header_value(value: &str) -> String {
+    value.chars().filter(|c| *c != '\r' && *c != '\n').collect()
+}
+
+fn build_ffmpeg_hls_input_args(
+    url: &str,
+    user_agent: Option<&str>,
+    authorization: Option<&str>,
+) -> Vec<String> {
+    let mut header_lines: Vec<String> = Vec::new();
+    if let Some(authorization) = authorization {
+        header_lines.push(format!(
+            "Authorization: {}",
+            sanitize_header_value(authorization)
+        ));
+    }
+    if let Some(user_agent) = user_agent {
+        header_lines.push(format!("User-Agent: {}", sanitize_header_value(user_agent)));
+    }
+    let mut args: Vec<String> = vec![
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-fflags",
+        "nobuffer",
+        "-probesize",
+        "1000000",
+        "-analyzeduration",
+        "1000000",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    if !header_lines.is_empty() {
+        args.push("-headers".to_string());
+        args.push(format!("{}\r\n", header_lines.join("\r\n")));
+    }
+    args.push("-i".to_string());
+    args.push(url.to_string());
+    args.extend(build_ffmpeg_tail_args());
+    args
 }
 
 // ---------------------------------------------------------------------------
@@ -1250,6 +1340,78 @@ mod tests {
         let (path, source) = candidates.last().expect("at least one candidate");
         assert_eq!(path, "ffmpeg");
         assert_eq!(*source, FfmpegSource::System);
+    }
+
+    // 0.11.30: HLS input mode — ffmpeg reads the playlist itself.
+    #[test]
+    fn build_ffmpeg_hls_input_args_reads_playlist_directly() {
+        let args = build_ffmpeg_hls_input_args(
+            "https://example.com/live/u/p/123.m3u8",
+            Some("CouchHub-TV/1.0"),
+            Some("Basic dXNlcjpwYXNz"),
+        );
+        // Input options precede -i; auth rides -headers, never the URL.
+        assert_eq!(
+            args,
+            vec![
+                "-hide_banner",
+                "-loglevel",
+                "warning",
+                "-fflags",
+                "nobuffer",
+                "-probesize",
+                "1000000",
+                "-analyzeduration",
+                "1000000",
+                "-headers",
+                "Authorization: Basic dXNlcjpwYXNz\r\nUser-Agent: CouchHub-TV/1.0\r\n",
+                "-i",
+                "https://example.com/live/u/p/123.m3u8",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-af",
+                "aresample=async=1:first_pts=0",
+                "-ac",
+                "2",
+                "-b:a",
+                "192k",
+                "-muxdelay",
+                "0",
+                "-muxpreload",
+                "0",
+                "-flush_packets",
+                "1",
+                "-f",
+                "mpegts",
+                "pipe:1",
+            ]
+        );
+        assert!(!args.iter().any(|a| a == "pipe:0"));
+    }
+
+    #[test]
+    fn build_ffmpeg_hls_input_args_omits_headers_when_anonymous() {
+        let args = build_ffmpeg_hls_input_args("https://example.com/live/1.m3u8", None, None);
+        assert!(!args.iter().any(|a| a == "-headers"));
+        assert_eq!(
+            args[args.iter().position(|a| a == "-i").unwrap() + 1],
+            "https://example.com/live/1.m3u8"
+        );
+    }
+
+    #[test]
+    fn sanitize_header_value_strips_crlf() {
+        assert_eq!(
+            sanitize_header_value("Basic abc\r\nX-Injected: 1"),
+            "Basic abcX-Injected: 1"
+        );
+        assert_eq!(sanitize_header_value("ok"), "ok");
     }
 
     #[test]

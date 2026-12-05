@@ -49,6 +49,14 @@ export interface PlaybackCodecInfo {
   videoCodec: string | null
   audioCodec: string | null
   errorDetail: string | null
+  /**
+   * Set when hls.js proved the audio track undecodable AND removed every
+   * rendition carrying that codec, so the mount cannot recover in-engine
+   * (0.11.30: AC-3 on a Windows WebView). The caller escalates straight to
+   * give-up instead of burning the one free retune on the same demuxer.
+   * Reset on every hls.js attach.
+   */
+  audioCodecDoomed?: boolean
 }
 
 export interface DrmOptions {
@@ -1177,6 +1185,29 @@ const PARSE_ERROR_PROGRESS_S = 1.5
 // "Buffering…". WeakMap so a destroyed instance drops its entry.
 const hlsLoaderStates = new WeakMap<object, HlsLoaderState>()
 
+/**
+ * 0.11.30: decides whether an hls.js audio-codec failure has already doomed
+ * the mount. When MSE cannot create the audio SourceBuffer, hls.js fires a
+ * NON-fatal `bufferAddCodecError` (ErrorDetails.BUFFER_ADD_CODEC_ERROR) and
+ * its error controller removes every rendition carrying that audio codec.
+ * If no usable level survives, the stream controller has nothing left to
+ * load: the first fragments play out (~2s of picture, no audio), the buffer
+ * drains, and the app retunes into the same wall forever — the Live TV loop
+ * of 5 Dec 2026. A level surviving (mixed-codec manifest) or a video-track
+ * failure is NOT doomed: hls.js switches rendition and can still recover.
+ */
+export function isUnrecoverableAudioCodecError(input: {
+  details: string | null | undefined
+  sourceBufferName: string | null | undefined
+  usableLevelCount: number
+}): boolean {
+  return (
+    input.details === "bufferAddCodecError" &&
+    input.sourceBufferName === "audio" &&
+    input.usableLevelCount === 0
+  )
+}
+
 function attachHlsToVideo(
   Hls: any,
   video: HTMLVideoElement,
@@ -1192,6 +1223,8 @@ function attachHlsToVideo(
     try { existing.destroy() } catch {}
     active.set(null)
   }
+  // A doom flag from an earlier tune must not leak into this one.
+  codecState.audioCodecDoomed = false
   // Native <video src> cannot carry a header, so those paths pass the
   // original url through as best-effort; the hls.js paths get the split form.
   const { url: cleanUrl, authorization } = splitUrlAuth(url)
@@ -1320,6 +1353,29 @@ function attachHlsToVideo(
     if (!data?.fatal) {
       telemetry?.emit("engine-error", String(data?.details || "hls non-fatal error"))
       if (isParseError && parseErrorStormExhausted()) {
+        try { hls.destroy() } catch {}
+        if (active.get() === hls) active.set(null)
+        telemetry?.emit("fatal", String(data.details))
+        onGiveUp()
+        return
+      }
+      // 0.11.30 fast path: the audio track is undecodable AND hls.js has
+      // already removed every rendition carrying it, so nothing in-engine
+      // can recover. Waiting for the stall/starvation guards would only
+      // loop the same doomed mount for ~2.5 min. Give up now; the caller
+      // routes an audio verdict to the ffmpeg transcode proxy.
+      if (
+        isUnrecoverableAudioCodecError({
+          details: String(data?.details || ""),
+          sourceBufferName: data?.sourceBufferName ?? null,
+          usableLevelCount: (hls as any).levels?.length ?? 0,
+        })
+      ) {
+        codecState.audioCodecDoomed = true
+        log.warn("[xt:player] hls.js audio codec unsupported and no usable level remains - giving up on this demuxer", {
+          audioCodec: codecState.audioCodec,
+          mimeType: data?.mimeType,
+        })
         try { hls.destroy() } catch {}
         if (active.get() === hls) active.set(null)
         telemetry?.emit("fatal", String(data.details))
