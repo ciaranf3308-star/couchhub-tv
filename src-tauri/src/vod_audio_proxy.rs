@@ -54,6 +54,10 @@ type SessionMap = Arc<Mutex<HashMap<String, Arc<VodAudioSession>>>>;
 #[derive(Debug, Clone, PartialEq)]
 struct FfmpegProbe {
     path: String,
+    /// True when this ffmpeg can carry an AVI video transcode: it has the
+    /// AVI demuxer and the libx264 encoder. Only consulted when a video
+    /// probe decides the source video is not copyable (0.11.31).
+    video_transcode_available: bool,
 }
 
 // Path-keyed, process-lifetime cache: a binary swapped in place serves a stale verdict.
@@ -148,6 +152,55 @@ pub async fn vod_audio_remux_available(
 pub struct RegisterVodAudioRemuxResponse {
     pub session_id: String,
     pub playback_url: String,
+    /// True when the probe decided the source video codec can't survive
+    /// the MSE path and ffmpeg is transcoding it to H.264 (0.11.31 AVI).
+    /// False for the plain copy remux; the frontend shows a one-time
+    /// "converting" notice only in this case.
+    pub video_transcode: bool,
+    /// ffmpeg codec name of the first video stream, when the probe ran.
+    pub video_codec: Option<String>,
+}
+
+// How long `ffmpeg -i` gets to print the input's stream list before the
+// probe gives up and the register falls back to transcoding the video.
+const VIDEO_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Runs `ffmpeg -hide_banner -i <input_url>` and parses the stream list
+/// from its stderr. The probe reads through the same loopback forward
+/// URL the transcode will read, so it works for remote https sources
+/// the sidecar can't fetch directly. Any failure (spawn, timeout, empty
+/// output) returns empty streams — the caller treats that as "transcode",
+/// the safe fallback, rather than failing the mount.
+async fn probe_video_streams(ffmpeg_path: &str, input_url: &str) -> VodProbeStreams {
+    let mut command = TokioCommand::new(ffmpeg_path);
+    command
+        .args(["-hide_banner", "-i", input_url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            log::warn!("[vod-audio-proxy] video probe failed to spawn ffmpeg: {error}");
+            return VodProbeStreams::default();
+        }
+    };
+    match tokio::time::timeout(VIDEO_PROBE_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(output)) => parse_ffmpeg_probe_streams(&String::from_utf8_lossy(&output.stderr)),
+        Ok(Err(error)) => {
+            log::warn!("[vod-audio-proxy] video probe failed: {error}");
+            VodProbeStreams::default()
+        }
+        Err(_) => {
+            log::warn!("[vod-audio-proxy] video probe timed out after {VIDEO_PROBE_TIMEOUT:?}");
+            VodProbeStreams::default()
+        }
+    }
 }
 
 #[tauri::command]
@@ -161,6 +214,8 @@ pub async fn register_vod_audio_remux(
     start_seconds: f64,
     transcode_audio: bool,
     ffmpeg_path: Option<String>,
+    probe_video: bool,
+    device_supports_hevc: bool,
 ) -> Result<RegisterVodAudioRemuxResponse, String> {
     let parsed = tauri::Url::parse(&url).map_err(|e| format!("OTHER:{e}"))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -175,8 +230,8 @@ pub async fn register_vod_audio_remux(
     // One live session at a time; tear down before starting the next.
     teardown_active_session(&state).await;
 
-    let resolved_ffmpeg_path = match ensure_probed(&state, ffmpeg_path).await {
-        (Some(probe), _) => probe.path,
+    let resolved_probe = match ensure_probed(&state, ffmpeg_path).await {
+        (Some(probe), _) => probe,
         (None, _) => {
             return Err(
                 "NOT_FOUND:ffmpeg with Matroska/MOV demuxers and H.264/HEVC decoders not found"
@@ -184,6 +239,7 @@ pub async fn register_vod_audio_remux(
             )
         }
     };
+    let resolved_ffmpeg_path = resolved_probe.path.clone();
 
     let port = ensure_server_started(&state).await?;
     let token = generate_token();
@@ -217,7 +273,39 @@ pub async fn register_vod_audio_remux(
     } else {
         format!("http://127.0.0.1:{port}/forward/{token}/stream")
     };
-    let ffmpeg_args = build_ffmpeg_args(&input_url, audio_stream_index, start_seconds, transcode_audio);
+
+    // 0.11.31 AVI: probe the source's video codec before spawning the
+    // transcode. Copy when Chromium's MSE can decode it (H.264, or HEVC
+    // on a device with a decoder); transcode to H.264 otherwise. A
+    // failed or empty probe falls back to transcoding — a wrong guess
+    // there still plays, just costs CPU.
+    let mut probed_video_codec: Option<String> = None;
+    let mut transcode_video = false;
+    if probe_video {
+        let streams = probe_video_streams(&resolved_ffmpeg_path, &input_url).await;
+        probed_video_codec = streams.video_codec.clone();
+        transcode_video =
+            video_codec_needs_transcode(streams.video_codec.as_deref(), device_supports_hevc);
+        log::info!(
+            "[vod-audio-proxy] video probe: codec={:?} transcode_video={transcode_video}",
+            probed_video_codec
+        );
+        if transcode_video && !resolved_probe.video_transcode_available {
+            remove_session(&state, &token);
+            return Err(
+                "OTHER:ffmpeg cannot transcode this video (no AVI demuxer or libx264 encoder)"
+                    .to_string(),
+            );
+        }
+    }
+
+    let ffmpeg_args = build_ffmpeg_args(
+        &input_url,
+        audio_stream_index,
+        start_seconds,
+        transcode_audio,
+        transcode_video,
+    );
 
     let mut command = TokioCommand::new(&resolved_ffmpeg_path);
     command
@@ -287,6 +375,8 @@ pub async fn register_vod_audio_remux(
     Ok(RegisterVodAudioRemuxResponse {
         session_id: token.clone(),
         playback_url: format!("http://127.0.0.1:{port}/live/{token}"),
+        video_transcode: transcode_video,
+        video_codec: probed_video_codec,
     })
 }
 
@@ -402,7 +492,93 @@ fn http_input_reconnect_args(input_url: &str) -> Vec<String> {
     .collect()
 }
 
-fn build_ffmpeg_args(input_url: &str, audio_stream_index: u32, start_seconds: f64, transcode_audio: bool) -> Vec<String> {
+// --- Video probe (0.11.31): AVI copy-vs-transcode decision (pure, unit-tested) ---
+
+// Result of `ffmpeg -hide_banner -i <input>`: the first video and audio
+// codec names ffmpeg reports, e.g. ("mpeg4", "mp3") for a DivX AVI or
+// ("h264", "ac3") for an H.264 AVI. None when ffmpeg printed no such
+// stream (or nothing parseable at all).
+#[derive(Debug, Clone, PartialEq, Default)]
+struct VodProbeStreams {
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
+}
+
+/// Parses one `Stream #0:0: Video: mpeg4 (Simple Profile) ...` /
+/// `Stream #0:1(eng): Audio: ac3, ...` line. The codec token is the
+/// first whitespace-delimited word after "Video:" / "Audio:"; the
+/// optional `(lang)` tag between the index and the colon is skipped.
+fn parse_probe_stream_line(line: &str) -> Option<(&str, String)> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix("Stream #")?;
+    // Skip "0:0" / "0:1(eng)" up to the ": Video:" / ": Audio:" marker.
+    let (kind, after) = rest
+        .split_once(": Video:")
+        .map(|(_, after)| ("video", after))
+        .or_else(|| rest.split_once(": Audio:").map(|(_, after)| ("audio", after)))?;
+    let codec = after
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '(')
+        .next()
+        .filter(|token| !token.is_empty())?;
+    Some((kind, codec.to_string()))
+}
+
+fn parse_ffmpeg_probe_streams(stderr: &str) -> VodProbeStreams {
+    let mut streams = VodProbeStreams::default();
+    for line in stderr.lines() {
+        if let Some((kind, codec)) = parse_probe_stream_line(line) {
+            if kind == "video" && streams.video_codec.is_none() {
+                streams.video_codec = Some(codec);
+            } else if kind == "audio" && streams.audio_codec.is_none() {
+                streams.audio_codec = Some(codec);
+            }
+        }
+        if streams.video_codec.is_some() && streams.audio_codec.is_some() {
+            break;
+        }
+    }
+    streams
+}
+
+/// The remux output is MPEG-TS played through mpegts.js into MSE, so the
+/// only video codecs that survive a `-c:v copy` are the ones Chromium's
+/// MSE decodes from TS: H.264 always, HEVC only when the device reports
+/// a decoder. Everything else — the usual AVI payload MPEG-4 Part 2
+/// (DivX/Xvid, ffmpeg name `mpeg4`), WMV, MJPEG, VPx, an unknown codec,
+/// or a probe that produced nothing — must be transcoded to H.264.
+fn video_codec_needs_transcode(codec: Option<&str>, device_supports_hevc: bool) -> bool {
+    match codec.map(|value| value.trim().to_ascii_lowercase()) {
+        Some(codec) if codec == "h264" => false,
+        Some(codec) if codec == "hevc" => !device_supports_hevc,
+        _ => true,
+    }
+}
+
+/// `-c:v copy` for playable video; libx264 for everything else. The scale
+/// filter forces even dimensions (libx264 rejects odd ones, common in
+/// cropped DivX rips) and the format filter drops 10-bit sources to
+/// 8-bit yuv420p, which MSE decodes everywhere.
+fn build_ffmpeg_video_args(transcode_video: bool) -> Vec<String> {
+    if !transcode_video {
+        return ["-c:v", "copy"].into_iter().map(str::to_string).collect();
+    }
+    [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-vf",
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn build_ffmpeg_args(input_url: &str, audio_stream_index: u32, start_seconds: f64, transcode_audio: bool, transcode_video: bool) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-hide_banner".to_string(),
         // info (not warning) so ffmpeg prints the "Stream mapping:"
@@ -430,8 +606,9 @@ fn build_ffmpeg_args(input_url: &str, audio_stream_index: u32, start_seconds: f6
     args.push("0:v:0".to_string());
     args.push("-map".to_string());
     args.push(format!("0:a:{audio_stream_index}?"));
-    args.push("-c:v".to_string());
-    args.push("copy".to_string());
+    // Copy for playable video; libx264 transcode when the probe decided
+    // the source codec can't survive the MSE path (0.11.31 AVI).
+    args.extend(build_ffmpeg_video_args(transcode_video));
     if transcode_audio {
         args.extend(
             [
@@ -558,6 +735,24 @@ fn decoders_support_video_timestamp_inference(stdout: &str) -> bool {
     has_decoder("h264") && has_decoder("hevc")
 }
 
+// AVI remux (0.11.31) needs the AVI demuxer to read the source at all.
+fn demuxers_support_avi(stdout: &str) -> bool {
+    stdout.lines().any(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        fields.get(1).is_some_and(|field| field.eq_ignore_ascii_case("avi"))
+    })
+}
+
+// A video transcode needs the libx264 encoder; a full ffmpeg build ships
+// it, a minimal one may not — checked here rather than at spawn time so
+// the register fails honestly instead of starting a doomed ffmpeg.
+fn encoders_support_libx264(stdout: &str) -> bool {
+    stdout.lines().any(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        fields.get(1).is_some_and(|field| field.eq_ignore_ascii_case("libx264"))
+    })
+}
+
 async fn probe_ffmpeg_listing(path: &str, flag: &str) -> Result<String, String> {
     let mut command = TokioCommand::new(path);
     command
@@ -591,8 +786,14 @@ async fn probe_candidate(path: &str) -> Option<FfmpegProbe> {
     {
         return None;
     }
+    let video_transcode_available = demuxers_support_avi(&demuxers_stdout)
+        && probe_ffmpeg_listing(path, "-encoders")
+            .await
+            .map(|stdout| encoders_support_libx264(&stdout))
+            .unwrap_or(false);
     Some(FfmpegProbe {
         path: path.to_string(),
+        video_transcode_available,
     })
 }
 
@@ -1595,7 +1796,7 @@ mod tests {
 
     #[test]
     fn build_ffmpeg_args_copies_audio_by_default() {
-        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 1, 0.0, false);
+        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 1, 0.0, false, false);
         assert_eq!(
             args,
             vec![
@@ -1638,7 +1839,7 @@ mod tests {
 
     #[test]
     fn build_ffmpeg_args_transcodes_audio_to_aac_when_requested() {
-        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 2, 0.0, true);
+        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 2, 0.0, true, false);
         assert_eq!(
             args,
             vec![
@@ -1687,7 +1888,7 @@ mod tests {
 
     #[test]
     fn build_ffmpeg_args_places_ss_before_i_when_start_seconds_is_meaningful() {
-        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 0, 12.5, false);
+        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 0, 12.5, false, false);
         let no_accurate_seek_index = args
             .iter()
             .position(|arg| arg == "-noaccurate_seek")
@@ -1704,7 +1905,7 @@ mod tests {
 
     #[test]
     fn build_ffmpeg_args_omits_ss_for_negligible_start_seconds() {
-        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 0, 0.05, false);
+        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 0, 0.05, false, false);
         assert!(!args.iter().any(|arg| arg == "-ss"), "-ss must be omitted below the threshold");
         assert!(
             !args.iter().any(|arg| arg == "-noaccurate_seek"),
@@ -1714,7 +1915,7 @@ mod tests {
 
     #[test]
     fn build_ffmpeg_args_places_reconnect_flags_before_i() {
-        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 0, 0.0, false);
+        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 0, 0.0, false, false);
         let reconnect_index = args
             .iter()
             .position(|arg| arg == "-reconnect")
@@ -1725,7 +1926,7 @@ mod tests {
 
     #[test]
     fn build_ffmpeg_args_places_readrate_pacing_flags_before_i() {
-        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 0, 0.0, false);
+        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 0, 0.0, false, false);
         let readrate_index = args.iter().position(|arg| arg == "-readrate").expect("-readrate must be present");
         assert_eq!(args[readrate_index + 1], "1.5");
         let burst_index = args
@@ -1740,11 +1941,109 @@ mod tests {
 
     #[test]
     fn build_ffmpeg_args_keeps_readrate_pacing_after_a_seek() {
-        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 0, 12.5, false);
+        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 0, 12.5, false, false);
         assert!(
             args.iter().any(|arg| arg == "-readrate"),
             "seeking must not drop the pacing flags: readrate applies to post-seek reading"
         );
+    }
+
+    // 0.11.31 AVI: video transcode argv — libx264 with even-dimension
+    // + yuv420p guards, video copied nowhere else.
+    #[test]
+    fn build_ffmpeg_args_transcodes_video_to_h264_when_requested() {
+        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 0, 0.0, true, true);
+        let video_index = args.iter().position(|arg| arg == "-c:v").expect("-c:v must be present");
+        assert_eq!(args[video_index + 1], "libx264");
+        assert!(args.contains(&"-preset".to_string()));
+        assert!(args.contains(&"veryfast".to_string()));
+        assert!(args.contains(&"-crf".to_string()));
+        assert!(args.contains(&"23".to_string()));
+        let vf_index = args.iter().position(|arg| arg == "-vf").expect("-vf must be present");
+        assert_eq!(
+            args[vf_index + 1],
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
+        );
+    }
+
+    #[test]
+    fn build_ffmpeg_args_copies_video_by_default() {
+        let args = build_ffmpeg_args("http://127.0.0.1:9000/forward/abc/stream", 0, 0.0, false, false);
+        let video_index = args.iter().position(|arg| arg == "-c:v").expect("-c:v must be present");
+        assert_eq!(args[video_index + 1], "copy");
+        assert!(!args.iter().any(|arg| arg == "libx264"));
+    }
+
+    // 0.11.31 AVI: `ffmpeg -i` stderr parsing. Realistic excerpts.
+    const FFMPEG_AVI_DIVX: &str = "ffmpeg version 6.1.1\nInput #0, avi, from 'http://127.0.0.1:9000/forward/abc/stream':\n  Metadata:\n    encoder         : VirtualDubMod 1.5.10.2\n  Duration: 01:41:33.00, start: 0.000000, bitrate: 1498 kb/s\n  Stream #0:0: Video: mpeg4 (Simple Profile) (XVID / 0x44495658), yuv420p, 720x304 [SAR 1:1 DAR 45:19], 1490 kb/s, 23.98 fps, 23.98 tbr, 23.98 tbn\n  Stream #0:1: Audio: mp3 (U[0][0][0] / 0x0055), 48000 Hz, stereo, fltp, 128 kb/s\n";
+
+    const FFMPEG_AVI_H264: &str = "Input #0, avi, from 'http://127.0.0.1:9000/forward/abc/stream':\n  Duration: 00:42:10.00, start: 0.000000, bitrate: 3200 kb/s\n  Stream #0:0: Video: h264 (High) (avc1 / 0x31637661), yuv420p, 1280x720, 25 fps, 25 tbr, 25 tbn\n  Stream #0:1(eng): Audio: ac3, 48000 Hz, 5.1(side), fltp, 448 kb/s (default)\n  Stream #0:2(eng): Subtitle: ssa\n";
+
+    #[test]
+    fn probe_streams_parses_divx_avi() {
+        let streams = parse_ffmpeg_probe_streams(FFMPEG_AVI_DIVX);
+        assert_eq!(streams.video_codec.as_deref(), Some("mpeg4"));
+        assert_eq!(streams.audio_codec.as_deref(), Some("mp3"));
+    }
+
+    #[test]
+    fn probe_streams_parses_h264_avi_with_language_tags() {
+        let streams = parse_ffmpeg_probe_streams(FFMPEG_AVI_H264);
+        assert_eq!(streams.video_codec.as_deref(), Some("h264"));
+        assert_eq!(streams.audio_codec.as_deref(), Some("ac3"));
+    }
+
+    #[test]
+    fn probe_streams_returns_none_for_garbage() {
+        let streams = parse_ffmpeg_probe_streams("At least one output file must be specified\n");
+        assert_eq!(streams, VodProbeStreams::default());
+        let empty = parse_ffmpeg_probe_streams("");
+        assert_eq!(empty, VodProbeStreams::default());
+    }
+
+    #[test]
+    fn probe_streams_takes_the_first_video_and_audio_streams() {
+        let stderr = "Input #0, avi, from 'x':\n  Stream #0:0: Video: mpeg4, yuv420p, 640x480\n  Stream #0:1: Video: mjpeg, yuv420p, 160x120\n  Stream #0:2: Audio: mp3, 44100 Hz\n  Stream #0:3: Audio: ac3, 48000 Hz\n";
+        let streams = parse_ffmpeg_probe_streams(stderr);
+        assert_eq!(streams.video_codec.as_deref(), Some("mpeg4"));
+        assert_eq!(streams.audio_codec.as_deref(), Some("mp3"));
+    }
+
+    #[test]
+    fn video_codec_needs_transcode_copies_h264_and_hevc_on_capable_devices() {
+        assert!(!video_codec_needs_transcode(Some("h264"), false));
+        assert!(!video_codec_needs_transcode(Some("H264"), false));
+        assert!(!video_codec_needs_transcode(Some("hevc"), true));
+    }
+
+    #[test]
+    fn video_codec_needs_transcode_transcodes_mpeg4_and_hevc_without_a_decoder() {
+        assert!(video_codec_needs_transcode(Some("mpeg4"), false));
+        assert!(video_codec_needs_transcode(Some("mpeg4"), true));
+        assert!(video_codec_needs_transcode(Some("hevc"), false));
+        assert!(video_codec_needs_transcode(Some("wmv3"), false));
+        assert!(video_codec_needs_transcode(Some("mjpeg"), false));
+    }
+
+    #[test]
+    fn video_codec_needs_transcode_transcodes_unknown_and_missing_codecs() {
+        assert!(video_codec_needs_transcode(None, false));
+        assert!(video_codec_needs_transcode(None, true));
+        assert!(video_codec_needs_transcode(Some(""), false));
+    }
+
+    #[test]
+    fn demuxers_support_avi_matches_the_avi_demuxer_line() {
+        let listing = " D  avi             AVI (Audio Video Interleaved)\n D  matroska        Matroska / WebM\n D  mov,mp4,m4a     QuickTime / MOV\n";
+        assert!(demuxers_support_avi(listing));
+        assert!(!demuxers_support_avi(" D  matroska        Matroska / WebM\n"));
+    }
+
+    #[test]
+    fn encoders_support_libx264_matches_the_encoder_line() {
+        let listing = " V..... libx264            libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10\n V..... aac                AAC (Advanced Audio Coding)\n";
+        assert!(encoders_support_libx264(listing));
+        assert!(!encoders_support_libx264(" V..... aac                AAC (Advanced Audio Coding)\n"));
     }
 
     #[test]
@@ -1767,7 +2066,7 @@ mod tests {
 
     #[test]
     fn build_ffmpeg_args_omits_reconnect_flags_for_a_local_file_input() {
-        let args = build_ffmpeg_args("/Users/example/movie.mkv", 0, 0.0, false);
+        let args = build_ffmpeg_args("/Users/example/movie.mkv", 0, 0.0, false, false);
         assert!(
             !args.iter().any(|arg| arg == "-reconnect"),
             "-reconnect must be omitted for a non-http input"

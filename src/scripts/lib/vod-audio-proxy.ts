@@ -12,11 +12,19 @@ export interface VodAudioRemuxOptions {
   audioStreamIndex: number
   startSeconds: number
   transcodeAudio: boolean
+  /** 0.11.31 AVI: probe the source's video codec inside the register and transcode it to H.264 when Chromium's MSE can't decode it. */
+  probeVideo?: boolean
+  /** Only meaningful with probeVideo: copy HEVC when the device reports a decoder. */
+  deviceSupportsHevc?: boolean
 }
 
 export interface VodAudioRemuxSession {
   sessionId: string
   playbackUrl: string
+  /** True when the register transcoded the video to H.264 (0.11.31 AVI probe decision). */
+  videoTranscode?: boolean
+  /** ffmpeg codec name of the first video stream, when the probe ran. */
+  videoCodec?: string | null
 }
 
 export interface VodAudioErrorPayload {
@@ -106,13 +114,20 @@ export async function startVodAudioRemux(
       audioStreamIndex: options.audioStreamIndex,
       startSeconds: options.startSeconds,
       transcodeAudio: options.transcodeAudio,
+      probeVideo: options.probeVideo ?? false,
+      deviceSupportsHevc: options.deviceSupportsHevc ?? false,
       ffmpegPath: getFfmpegPath() || null,
-    })) as { sessionId?: string; playbackUrl?: string }
+    })) as { sessionId?: string; playbackUrl?: string; videoTranscode?: boolean; videoCodec?: string | null }
     if (!result?.sessionId || !result?.playbackUrl) {
       throw new Error("register_vod_audio_remux returned an unexpected shape")
     }
     activeSessionId = result.sessionId
-    return { sessionId: result.sessionId, playbackUrl: result.playbackUrl }
+    return {
+      sessionId: result.sessionId,
+      playbackUrl: result.playbackUrl,
+      videoTranscode: result.videoTranscode ?? false,
+      videoCodec: result.videoCodec ?? null,
+    }
   } catch (err) {
     log.warn("[xt:vod-audio-proxy] register_vod_audio_remux failed:", err)
     return null

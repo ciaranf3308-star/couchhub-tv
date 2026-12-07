@@ -1759,6 +1759,7 @@
   "player.subtitleDelay": "Subtitle delay {value}",
   "player.audio": "Audio",
   "player.audio.switchFailed": "Couldn't switch audio track - returned to the original audio",
+  "vod.remux.videoTranscoding": "Converting this video so the built-in player can play it…",
   "player.stats.title": "Playback stats",
   "player.stats.on": "Playback stats on",
   "player.stats.off": "Playback stats off",
