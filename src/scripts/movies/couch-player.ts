@@ -123,6 +123,13 @@ export interface CouchVodPlayerOptions {
   logTag: string;
   videoElementId: string;
   src: string;
+  /**
+   * Forces the mount backend (0.11.32): the Couch detail callers pass the
+   * embedded fallback here after an external launch failed, so the mount
+   * uses the built-in player without touching the stored setting. Defaults
+   * to the stored backend.
+   */
+  backend?: PlayerBackend;
   /** Known duration in seconds (provider info); seeds the timeline when the container reports none. */
   durationSeconds?: number | null;
   resumeSeconds?: number;
@@ -211,7 +218,7 @@ export async function createCouchVodPlayer(
     opts.onError?.("Player element missing.");
     return null;
   }
-  const backend = getPlayerBackend() as PlayerBackend;
+  const backend = (opts.backend ?? getPlayerBackend()) as PlayerBackend;
   let mounted: Awaited<ReturnType<typeof mountPlayer>>;
   try {
     mounted = await mountPlayer(videoEl, backend, {
@@ -228,9 +235,12 @@ export async function createCouchVodPlayer(
   }
   if (mounted.kind !== "embedded") {
     // External backend (mpv/vlc): the launcher owns playback; the Couch
-    // OSD has nothing to drive. The caller falls back to its own
-    // external-launch path instead.
-    opts.onError?.("External player backend selected.");
+    // OSD has nothing to drive. The Couch callers launch it before they
+    // get here and only reach this branch when no launch was attempted,
+    // so name the backend and the fix instead of leaving a bare status.
+    opts.onError?.(
+      `External player (${backend.toUpperCase()}) selected — switch the playback backend in Settings → Playback to play in the app.`,
+    );
     return null;
   }
   const handle: VjsLikeHandle = mounted.handle;

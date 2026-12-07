@@ -62,6 +62,8 @@ import {
   closeOpenTrackLists,
   type CouchVodPlayerHandle,
 } from "@/scripts/movies/couch-player.ts";
+import { resolveExternalBackendPlayback } from "@/scripts/lib/external-player-button.ts";
+import { getPlayerBackend } from "@/scripts/lib/app-settings.js";
 import { renderCouchCards } from "@/scripts/movies/couch-cards.ts";
 import { installDetailBackLayers } from "@/scripts/lib/back-handler.ts";
 import {
@@ -565,6 +567,15 @@ async function playEpisode(ep: Episode) {
   if (requestId !== playRequestId) return;
   const saved = activePlaylistId ? getProgress(activePlaylistId, "episode", ep.id) : null;
   const resumeAt = episodeResumePosition(saved);
+  // An external backend (MPV/VLC) plays out of process: launch it, and only
+  // fall back to the embedded player when the launch fails — never a dead
+  // Play button with just a status line (0.11.32).
+  const backendResolution = await resolveExternalBackendPlayback(src, resumeAt, "[xt:couch-series-detail]");
+  if (requestId !== playRequestId) return;
+  if (backendResolution === "launched") {
+    if (statusEl) statusEl.textContent = `Playing in ${getPlayerBackend().toUpperCase()}.`;
+    return;
+  }
   if (playerWrap) playerWrap.hidden = false;
   if (detailBody) detailBody.hidden = true;
   playerOpen = true;
@@ -574,6 +585,7 @@ async function playEpisode(ep: Episode) {
     logTag: "[xt:couch-series-detail]",
     videoElementId: "series-player",
     src,
+    backend: backendResolution,
     durationSeconds: ep.durationSeconds,
     resumeSeconds: resumeAt,
     autoplay: true,

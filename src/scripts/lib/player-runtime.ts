@@ -28,6 +28,7 @@ import {
   getPlayerReuseInstance,
   getUserAgent,
   EXTERNAL_PLAYER_BACKENDS,
+  DEFAULT_PLAYER_BACKEND,
 } from "@/scripts/lib/app-settings.js"
 import { bindMonoAudio, noteMonoSourceChange } from "@/scripts/lib/audio-effects.js"
 import { sandboxRuntimeSync } from "@/scripts/lib/sandbox.ts"
@@ -272,6 +273,22 @@ export function classifyError(raw: unknown, kind: ExternalPlayerKind, path: stri
 /** MPV has no Android build, so an mpv backend hands off to the system chooser there. */
 export function androidHandoffKindFor(kind: ExternalPlayerKind): AndroidHandoffKind {
   return kind === "vlc" ? "vlc" : "system"
+}
+
+/**
+ * Pure routing for Couch detail playback (0.11.32): an embedded backend
+ * mounts as-is; an external backend plays out of process when the platform
+ * can launch one, otherwise the caller falls back to the default embedded
+ * backend. "Available" here means the platform can launch a host binary —
+ * it does not mean MPV/VLC is actually installed, so the launch itself can
+ * still fail and the caller must fall back again.
+ */
+export function resolveCouchPlaybackBackend(
+  backend: PlayerBackend,
+  externalAvailable: boolean,
+): "launch-external" | PlayerBackend {
+  if (backend !== "mpv" && backend !== "vlc") return backend
+  return externalAvailable ? "launch-external" : DEFAULT_PLAYER_BACKEND
 }
 
 export function getExternalLauncher(kind: ExternalPlayerKind): ExternalLauncher {
