@@ -2,6 +2,7 @@
 import { log } from "@/scripts/lib/log.js"
 import { toastError } from "@/scripts/lib/toast.js"
 import { chooseMime } from "@/scripts/lib/morph-detail.js"
+import { deviceSupportsHevc } from "@/scripts/lib/codec-hints.ts"
 import {
   playWhenReady,
   desktopPlatform,
@@ -145,8 +146,14 @@ export async function mountVodPlayback(options: VodMountOptions): Promise<void> 
     ? planLocalVodContainerPlayback(options.localDownloadPath, containerPlanEnv)
     : planVodContainerPlayback(playSrc, containerPlanEnv)
   let resolvedContainer: "mkv" | "mp4" | null = null
+  const sourceContainer = options.localDownloadPath
+    ? detectVodContainerFromLocalPath(options.localDownloadPath)
+    : detectVodContainer(playSrc)
 
-  if (containerPlan.mode === "unsupported" && containerPlan.container === "avi" && !options.localDownloadPath) {
+  if (sourceContainer === "avi" && !options.localDownloadPath) {
+    // A provider-hosted mp4/mkv of the same title plays natively and is
+    // cheaper than a transcode remux, so check for one first — whether
+    // the plan is remux (ffmpeg available) or unsupported (no ffmpeg).
     const alternative = await probeVodContainerAlternative(playSrc)
     if (options.isStale()) return
     if (alternative) {
@@ -315,6 +322,10 @@ export async function mountVodPlayback(options: VodMountOptions): Promise<void> 
         options.getKnownDurationSecondsForSwitcher() || options.savedProgress?.duration || mountedPlayer.duration?.() || 0,
       tracks,
       mountRemuxImmediately: remuxOwnsInitialMount,
+      // 0.11.31 AVI: probe the video codec at register time and transcode
+      // it to H.264 when Chromium's MSE can't decode it.
+      probeVideo: detectedContainer === "avi",
+      deviceSupportsHevc: deviceSupportsHevc(),
       initialStartSeconds: options.resumePos,
       onRemuxUnrecoverable: (detail) => {
         log.warn(`${options.logTag} remux playback unavailable for this source:`, detail)

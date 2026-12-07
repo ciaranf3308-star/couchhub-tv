@@ -2,7 +2,7 @@
 
 import { log } from "@/scripts/lib/log.js"
 import { t } from "@/scripts/lib/i18n.js"
-import { toastError } from "@/scripts/lib/toast.js"
+import { toastError, toastWarn } from "@/scripts/lib/toast.js"
 import { getUserAgent } from "@/scripts/lib/app-settings.js"
 import { splitUrlAuth } from "@/scripts/lib/url-auth.ts"
 import { labelAudioTracks, type AudioTrackSource } from "@/scripts/lib/audio-tracks.ts"
@@ -40,6 +40,10 @@ export interface VodAudioSwitcherOptions {
   tracks: VodAudioTrackOption[]
   /** Force-mount the remux session right away instead of waiting for a track switch; used when the container can't play natively (e.g. MKV on WebKit desktop). */
   mountRemuxImmediately?: boolean
+  /** 0.11.31 AVI: probe the source's video codec at register time and transcode it to H.264 when Chromium's MSE can't decode it. */
+  probeVideo?: boolean
+  /** Only meaningful with probeVideo: copy HEVC when the device reports a decoder. */
+  deviceSupportsHevc?: boolean
   /** Only meaningful with mountRemuxImmediately: seconds to resume the mandatory initial remux at. */
   initialStartSeconds?: number
   /** Only meaningful with mountRemuxImmediately: fires once when the remux can't carry playback, either because the session failed to register or because it died mid-play. Remounting the original is not an option in that mode (the engine can't demux the container), so the caller owns the error UI. */
@@ -91,6 +95,8 @@ export interface VodAudioRemuxRequest {
   audioStreamIndex: number
   startSeconds: number
   transcodeAudio: boolean
+  probeVideo: boolean
+  deviceSupportsHevc: boolean
 }
 
 export function buildVodAudioRemuxRequest(
@@ -99,6 +105,7 @@ export function buildVodAudioRemuxRequest(
   startSeconds: number,
   userAgent: string | null,
   authorization: string | null,
+  video?: { probeVideo?: boolean; deviceSupportsHevc?: boolean },
 ): VodAudioRemuxRequest {
   return {
     url: cleanUrl,
@@ -107,6 +114,8 @@ export function buildVodAudioRemuxRequest(
     audioStreamIndex: track.audioStreamIndex,
     startSeconds: Math.max(0, startSeconds),
     transcodeAudio: shouldTranscodeVodAudio(track.codec),
+    probeVideo: video?.probeVideo ?? false,
+    deviceSupportsHevc: video?.deviceSupportsHevc ?? false,
   }
 }
 
@@ -185,6 +194,9 @@ export function createVodAudioSwitcher(options: VodAudioSwitcherOptions): VodAud
   let activeSessionId: string | null = null
   let disposed = false
   let remuxUnrecoverableReported = false
+  // 0.11.31 AVI: the "converting" notice fires once per mount, on the
+  // initial mandatory transcode registration — not on every seek restart.
+  let transcodeToastShown = false
   // Guards against stale async resolutions after a newer switch.
   let generation = 0
   let seekingEl: HTMLVideoElement | null = null
@@ -351,7 +363,10 @@ export function createVodAudioSwitcher(options: VodAudioSwitcherOptions): VodAud
       options.sourceUrl,
       resolvedUserAgent,
     )
-    const request = buildVodAudioRemuxRequest(track, cleanUrl, startSeconds, userAgent, authorization)
+    const request = buildVodAudioRemuxRequest(track, cleanUrl, startSeconds, userAgent, authorization, {
+      probeVideo: options.probeVideo,
+      deviceSupportsHevc: options.deviceSupportsHevc,
+    })
     const session = await startVodAudioRemux(request)
     if (myGeneration !== generation) {
       // Superseded while the register was in flight.
@@ -373,6 +388,13 @@ export function createVodAudioSwitcher(options: VodAudioSwitcherOptions): VodAud
     activeSessionId = session.sessionId
     if (options.mountRemuxImmediately) {
       log.info("[xt:vod-mount] remux session registered", { sessionId: session.sessionId })
+      // 0.11.31 AVI: a video transcode takes a few seconds to produce
+      // its first frame — say so once, instead of leaving the spinner
+      // unexplained. Seek restarts re-register silently.
+      if (session.videoTranscode && !transcodeToastShown) {
+        transcodeToastShown = true
+        toastWarn(t("vod.remux.videoTranscoding"))
+      }
       armMidPlayHealthyResetTimer()
     }
     armProgrammaticSeekSuppression()

@@ -49,9 +49,14 @@ function planFromContainer(
 ): VodContainerPlan {
   if (!env.isTauriDesktop) return { mode: "direct" }
   if (!container) return { mode: "direct" }
-  // MPEG-4 Part 2 (the usual AVI payload) has no MSE remux path either - remuxing to TS wouldn't
-  // make it decodable, so there is no forceRemux escape hatch for AVI like there is for MKV.
-  if (container === "avi") return { mode: "unsupported", container: "avi" }
+  // AVI (0.11.31): Chromium can't demux the container, but the ffmpeg
+  // remux can — it probes the video codec at register time and copies it
+  // when MSE can decode it (H.264) or transcodes it to H.264 when it
+  // can't (the usual MPEG-4 Part 2 / DivX payload). Only when no ffmpeg
+  // exists is there no path at all, and the external-player hint stands.
+  if (container === "avi") {
+    return env.remuxAvailable ? { mode: "remux" } : { mode: "unsupported", container: "avi" }
+  }
   if (env.isWindows && !env.forceRemux) return { mode: "direct" }
   return env.remuxAvailable ? { mode: "remux" } : { mode: "unsupported", container: "mkv" }
 }

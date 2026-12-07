@@ -412,10 +412,10 @@ describe("Couch VOD pipeline (0.11.9)", () => {
     player?.dispose();
   });
 
-  it("an unsupported AVI with no alternative toasts, surfaces an error, and mounts nothing", async () => {
+  it("an AVI with no alternative and no remux available toasts, surfaces an error, and mounts nothing", async () => {
     harness.desktopPlatform = true;
     harness.isWindows = true;
-    harness.remuxAvailable = true;
+    harness.remuxAvailable = false;
     harness.probeResult = null;
     const onError = vi.fn();
     const player = await createCouchVodPlayer(
@@ -428,6 +428,26 @@ describe("Couch VOD pipeline (0.11.9)", () => {
     expect(harness.toasts.container).toBe(1);
     expect(onError).toHaveBeenCalledTimes(1);
     expect(harness.handles[0].srcCalls).toHaveLength(0);
+  });
+
+  it("an AVI with no alternative and the remux available mounts through the remux", async () => {
+    harness.desktopPlatform = true;
+    harness.isWindows = true;
+    harness.remuxAvailable = true;
+    harness.probeResult = null;
+    const onError = vi.fn();
+    const player = await createCouchVodPlayer(
+      baseOptions({
+        src: "https://provider.invalid/movie/user/pass/42.avi",
+        onError,
+      })
+    );
+    expect(player).not.toBeNull();
+    expect(harness.toasts.container).toBe(0);
+    expect(onError).not.toHaveBeenCalled();
+    expect(harness.switchers).toHaveLength(1);
+    expect(harness.switchers[0].options.probeVideo).toBe(true);
+    player?.dispose();
   });
 
   it("an AVI with a playable alternative re-plans and mounts the alternative", async () => {

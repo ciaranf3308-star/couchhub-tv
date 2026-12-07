@@ -106,7 +106,24 @@ describe("buildVodAudioRemuxRequest", () => {
       audioStreamIndex: 1,
       startSeconds: 42,
       transcodeAudio: true,
+      probeVideo: false,
+      deviceSupportsHevc: false,
     })
+  })
+
+  it("defaults probeVideo and deviceSupportsHevc to false when no video options are given", () => {
+    const request = buildVodAudioRemuxRequest(track, "https://host.example/movie.mkv", 0, null, null)
+    expect(request.probeVideo).toBe(false)
+    expect(request.deviceSupportsHevc).toBe(false)
+  })
+
+  it("passes probeVideo and deviceSupportsHevc through for the AVI video probe", () => {
+    const request = buildVodAudioRemuxRequest(track, "https://host.example/movie.avi", 0, null, null, {
+      probeVideo: true,
+      deviceSupportsHevc: true,
+    })
+    expect(request.probeVideo).toBe(true)
+    expect(request.deviceSupportsHevc).toBe(true)
   })
 
   it("clamps a negative startSeconds to zero", () => {

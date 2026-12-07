@@ -68,7 +68,7 @@ import {
   attachVodDeadAudioWatchdog,
   type DeadAudioWatchdogHandle,
 } from "@/scripts/lib/vod-dead-audio-watchdog.ts";
-import { describeAudioCodec } from "@/scripts/lib/codec-hints.ts";
+import { describeAudioCodec, deviceSupportsHevc } from "@/scripts/lib/codec-hints.ts";
 import { createVodPlaybackToasts } from "@/scripts/lib/vod-playback-toasts.ts";
 import type { StallWatchdogHandle } from "@/scripts/lib/stall-watchdog.ts";
 import { formatClock } from "@/scripts/movies/couch-movies.ts";
@@ -611,7 +611,10 @@ export async function createCouchVodPlayer(
   );
   let resolvedContainer: "mkv" | "mp4" | null = null;
 
-  if (containerPlan.mode === "unsupported" && containerPlan.container === "avi") {
+  if (detectVodContainer(playSrc) === "avi") {
+    // A provider-hosted mp4/mkv of the same title plays natively and is
+    // cheaper than a transcode remux, so check for one first — whether
+    // the plan is remux (ffmpeg available) or unsupported (no ffmpeg).
     const alternative = await probeVodContainerAlternative(playSrc).catch(
       () => null
     );
@@ -808,6 +811,10 @@ export async function createCouchVodPlayer(
       getKnownDurationSeconds: () => duration || handle.duration?.() || 0,
       tracks,
       mountRemuxImmediately: remuxOwnsInitialMount,
+      // 0.11.31 AVI: probe the video codec at register time and transcode
+      // it to H.264 when Chromium's MSE can't decode it.
+      probeVideo: detectedContainer === "avi",
+      deviceSupportsHevc: deviceSupportsHevc(),
       initialStartSeconds: resumeAt,
       onRemuxUnrecoverable: (detail) => {
         log.warn(

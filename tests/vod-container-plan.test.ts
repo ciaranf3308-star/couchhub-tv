@@ -25,8 +25,16 @@ describe("planVodContainerPlayback", () => {
     expect(plan).toEqual({ mode: "unsupported", container: "mkv" })
   })
 
-  it("routes an AVI on WebKit desktop to unsupported even when the remux proxy is available", () => {
+  it("routes an AVI on WebKit desktop to remux when the remux proxy is available (0.11.31: the probe decides copy vs transcode at register time)", () => {
     const plan = planVodContainerPlayback("https://host.example/movie.avi", webkitDesktop)
+    expect(plan).toEqual({ mode: "remux" })
+  })
+
+  it("routes an AVI on WebKit desktop to unsupported when the remux proxy isn't available", () => {
+    const plan = planVodContainerPlayback("https://host.example/movie.avi", {
+      ...webkitDesktop,
+      remuxAvailable: false,
+    })
     expect(plan).toEqual({ mode: "unsupported", container: "avi" })
   })
 
@@ -61,8 +69,16 @@ describe("planVodContainerPlayback", () => {
     ).toEqual({ mode: "remux" })
   })
 
-  it("routes an AVI on Windows to unsupported, same as WebKit desktop", () => {
+  it("routes an AVI on Windows to remux when the remux proxy is available, same as WebKit desktop", () => {
     const plan = planVodContainerPlayback("https://host.example/movie.avi", windowsDesktop)
+    expect(plan).toEqual({ mode: "remux" })
+  })
+
+  it("routes an AVI on Windows to unsupported when the remux proxy isn't available", () => {
+    const plan = planVodContainerPlayback("https://host.example/movie.avi", {
+      ...windowsDesktop,
+      remuxAvailable: false,
+    })
     expect(plan).toEqual({ mode: "unsupported", container: "avi" })
   })
 
@@ -107,8 +123,7 @@ describe("planVodContainerPlayback", () => {
       mode: "remux",
     })
     expect(planVodContainerPlayback("https://host.example/Movie.AVI", webkitDesktop)).toEqual({
-      mode: "unsupported",
-      container: "avi",
+      mode: "remux",
     })
   })
 
@@ -168,8 +183,16 @@ describe("planLocalVodContainerPlayback", () => {
     expect(plan).toEqual({ mode: "remux" })
   })
 
-  it("routes a locally downloaded AVI on WebKit desktop to unsupported", () => {
+  it("routes a locally downloaded AVI on WebKit desktop to remux when the remux proxy is available", () => {
     const plan = planLocalVodContainerPlayback("/Users/ludo/Downloads/Movie.avi", webkitDesktop)
+    expect(plan).toEqual({ mode: "remux" })
+  })
+
+  it("routes a locally downloaded AVI on WebKit desktop to unsupported without the remux proxy", () => {
+    const plan = planLocalVodContainerPlayback("/Users/ludo/Downloads/Movie.avi", {
+      ...webkitDesktop,
+      remuxAvailable: false,
+    })
     expect(plan).toEqual({ mode: "unsupported", container: "avi" })
   })
 
@@ -182,8 +205,16 @@ describe("planLocalVodContainerPlayback", () => {
     ).toEqual({ mode: "remux" })
   })
 
-  it("routes a locally downloaded AVI on Windows to unsupported", () => {
+  it("routes a locally downloaded AVI on Windows to remux when the remux proxy is available", () => {
     const plan = planLocalVodContainerPlayback("C:\\Downloads\\Movie.avi", windowsDesktop)
+    expect(plan).toEqual({ mode: "remux" })
+  })
+
+  it("routes a locally downloaded AVI on Windows to unsupported without the remux proxy", () => {
+    const plan = planLocalVodContainerPlayback("C:\\Downloads\\Movie.avi", {
+      ...windowsDesktop,
+      remuxAvailable: false,
+    })
     expect(plan).toEqual({ mode: "unsupported", container: "avi" })
   })
 
