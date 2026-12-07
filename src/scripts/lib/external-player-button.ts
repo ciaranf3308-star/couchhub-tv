@@ -17,6 +17,7 @@ import {
   getExternalPlayerPref,
   PLAYER_BACKEND_EVENT,
   EXTERNAL_PLAYER_BACKENDS,
+  DEFAULT_PLAYER_BACKEND,
   getRememberedAndroidPlayer,
   setRememberedAndroidPlayer,
   clearRememberedAndroidPlayer,
@@ -32,9 +33,11 @@ import {
   AndroidHandoffError,
   PlayerLaunchError,
   PlayerNotConfiguredError,
+  resolveCouchPlaybackBackend,
   type AndroidHandoffKind,
   type ExternalPlayerKind,
   type ExternalLaunchOptions,
+  type PlayerBackend,
 } from "@/scripts/lib/player-runtime.ts"
 import { openAndroidPlayerPicker } from "@/scripts/lib/player-picker-dialog.ts"
 import { pickExternalPlayer } from "@/scripts/lib/external-player-choice-dialog.ts"
@@ -406,4 +409,39 @@ export function surfaceLaunchError(err: unknown, kind: ExternalPlayerKind): void
   }
   log.error(`[xt:external-btn] ${playerName} launch threw:`, err)
   toastError(`Couldn't launch ${playerName}.`)
+}
+
+/**
+ * Couch detail Play with an external backend (0.11.32): when the stored
+ * playback backend is MPV/VLC, launch it out of process and return
+ * "launched" — the external player owns playback. Otherwise return the
+ * backend the caller should mount embedded with (the stored embedded
+ * backend, or the default when the external launch failed or the platform
+ * can't launch one). A failed launch toasts "Couldn't start VLC. Playing
+ * in the app instead." via surfaceLaunchErrorFallback — Play never ends in
+ * a bare status line with nothing launched.
+ */
+export async function resolveExternalBackendPlayback(
+  src: string,
+  resumeSeconds: number,
+  logTag: string,
+): Promise<"launched" | PlayerBackend> {
+  const stored = getPlayerBackend() as PlayerBackend
+  const routing = resolveCouchPlaybackBackend(stored, externalPlayersAvailable)
+  if (routing !== "launch-external") return routing
+  const kind = stored as ExternalPlayerKind
+  const launcher = getExternalLauncher(kind)
+  toast({
+    title:
+      t("settings.playback.launching", { player: kind.toUpperCase() }) ||
+      `Launching ${kind.toUpperCase()}…`,
+    duration: 2000,
+  })
+  try {
+    await launcher.launch(src, { resumeSeconds })
+    return "launched"
+  } catch (err) {
+    surfaceLaunchErrorFallback(err, kind, logTag)
+    return DEFAULT_PLAYER_BACKEND
+  }
 }

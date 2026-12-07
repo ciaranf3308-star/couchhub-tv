@@ -54,6 +54,8 @@ import {
   closeOpenTrackLists,
   type CouchVodPlayerHandle,
 } from "@/scripts/movies/couch-player.ts";
+import { resolveExternalBackendPlayback } from "@/scripts/lib/external-player-button.ts";
+import { getPlayerBackend } from "@/scripts/lib/app-settings.js";
 import { renderCouchCards } from "@/scripts/movies/couch-cards.ts";
 import { openCouchDialog } from "@/scripts/lib/couch-focus.ts";
 import { installDetailBackLayers } from "@/scripts/lib/back-handler.ts";
@@ -366,12 +368,22 @@ async function startPlayback(variantId: number = movieId, variantDetail: MovieDe
   }
   const saved = activePlaylistId ? getProgress(activePlaylistId, "vod", variantId) : null;
   const resumeAt = resumePosition(saved);
+  // An external backend (MPV/VLC) plays out of process: launch it, and only
+  // fall back to the embedded player when the launch fails — never a dead
+  // Play button with just a status line (0.11.32).
+  const backendResolution = await resolveExternalBackendPlayback(src, resumeAt, "[xt:couch-movie-detail]");
+  if (requestId !== playRequestId) return;
+  if (backendResolution === "launched") {
+    if (statusEl) statusEl.textContent = `Playing in ${getPlayerBackend().toUpperCase()}.`;
+    return;
+  }
   if (playerWrap) playerWrap.hidden = false;
   playerOpen = true;
   const created = await createCouchVodPlayer({
     logTag: "[xt:couch-movie-detail]",
     videoElementId: "movie-player",
     src,
+    backend: backendResolution,
     durationSeconds: variantDetail.runtimeSeconds,
     resumeSeconds: resumeAt,
     autoplay: true,

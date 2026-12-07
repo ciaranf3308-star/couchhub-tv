@@ -104,6 +104,7 @@ const harness = vi.hoisted(() => {
     FakeSwitcher,
     desktopPlatform: false,
     isWindows: false,
+    backend: "videojs",
     remuxAvailable: false,
     probeResult: null as { url: string; container: "mkv" | "mp4" } | null,
     audioTracks: [] as Array<{ id: string }>,
@@ -135,7 +136,7 @@ vi.mock("@/scripts/lib/player-runtime.ts", () => ({
 }));
 
 vi.mock("@/scripts/lib/app-settings.js", () => ({
-  getPlayerBackend: () => "videojs",
+  getPlayerBackend: () => harness.backend,
 }));
 
 vi.mock("@/scripts/lib/vod-audio-proxy.ts", async (importOriginal) => {
@@ -226,6 +227,7 @@ vi.mock("@/scripts/lib/log.js", () => ({
 }));
 
 import { createCouchVodPlayer } from "@/scripts/movies/couch-player";
+import { mountPlayer } from "@/scripts/lib/player-runtime.ts";
 import {
   buildRemuxContentKey,
   isRemuxPinnedContent,
@@ -284,6 +286,7 @@ beforeEach(() => {
   localStorage.clear();
   harness.desktopPlatform = false;
   harness.isWindows = false;
+  harness.backend = "videojs";
   harness.remuxAvailable = false;
   harness.probeResult = null;
   harness.audioTracks = [];
@@ -714,6 +717,41 @@ describe("Dead-audio watchdog on direct play (0.11.27)", () => {
     setCurrentTime(4);
     await vi.advanceTimersByTimeAsync(30000);
     expect(onRemuxRetry).not.toHaveBeenCalled();
+  });
+
+  it("an explicit backend override mounts that backend even when the stored backend is external (0.11.32)", async () => {
+    // The Couch callers pass the embedded fallback here after a failed
+    // external launch; the mount must honour it, not the stored VLC.
+    harness.backend = "vlc";
+    const player = await createCouchVodPlayer(
+      baseOptions({ backend: "artplayer" }),
+    );
+    expect(player).not.toBeNull();
+    const lastCall = vi.mocked(mountPlayer).mock.calls.at(-1);
+    expect(lastCall?.[1]).toBe("artplayer");
+    player?.dispose();
+  });
+
+  it("an external mount surfaces an actionable error naming the backend (0.11.32)", async () => {
+    // Regression: the 0.11.31 message was the bare "External player backend
+    // selected." — a status line with no fix and no launch.
+    harness.backend = "vlc";
+    vi.mocked(mountPlayer).mockImplementationOnce(async () => ({
+      kind: "external",
+      backend: "vlc",
+      launcher: {
+        kind: "vlc",
+        path: "",
+        launch: async () => ({ pid: 0, reused: false }),
+      },
+    }));
+    const onError = vi.fn();
+    const player = await createCouchVodPlayer(baseOptions({ onError }));
+    expect(player).toBeNull();
+    expect(onError).toHaveBeenCalledTimes(1);
+    const message = String(onError.mock.calls[0][0]);
+    expect(message).toContain("VLC");
+    expect(message).toContain("Settings");
   });
 
 });
