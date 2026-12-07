@@ -12,6 +12,7 @@ import {
   manifestKindFromExtension,
   shouldPreferNativeHls,
   androidHandoffKindFor,
+  resolveCouchPlaybackBackend,
   isUnrecoverableAudioCodecError,
 } from "../src/scripts/lib/player-runtime"
 
@@ -382,5 +383,23 @@ describe("isUnrecoverableAudioCodecError", () => {
   it("spares missing details", () => {
     expect(isUnrecoverableAudioCodecError({ ...audioAddCodec, details: null })).toBe(false)
     expect(isUnrecoverableAudioCodecError({ ...audioAddCodec, sourceBufferName: null })).toBe(false)
+  })
+})
+
+describe("resolveCouchPlaybackBackend (0.11.32)", () => {
+  it("mounts an embedded backend as-is", () => {
+    expect(resolveCouchPlaybackBackend("artplayer", true)).toBe("artplayer")
+    expect(resolveCouchPlaybackBackend("videojs", true)).toBe("videojs")
+    expect(resolveCouchPlaybackBackend("shaka", false)).toBe("shaka")
+  })
+
+  it("launches an external backend out of process when the platform can", () => {
+    expect(resolveCouchPlaybackBackend("mpv", true)).toBe("launch-external")
+    expect(resolveCouchPlaybackBackend("vlc", true)).toBe("launch-external")
+  })
+
+  it("falls back to the default embedded backend when the platform cannot launch one", () => {
+    expect(resolveCouchPlaybackBackend("mpv", false)).toBe("artplayer")
+    expect(resolveCouchPlaybackBackend("vlc", false)).toBe("artplayer")
   })
 })

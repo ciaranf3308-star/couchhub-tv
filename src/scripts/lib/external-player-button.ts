@@ -426,7 +426,7 @@ export async function resolveExternalBackendPlayback(
   resumeSeconds: number,
   logTag: string,
 ): Promise<"launched" | PlayerBackend> {
-  const stored = getPlayerBackend()
+  const stored = getPlayerBackend() as PlayerBackend
   const routing = resolveCouchPlaybackBackend(stored, externalPlayersAvailable)
   if (routing !== "launch-external") return routing
   const kind = stored as ExternalPlayerKind
